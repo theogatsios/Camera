@@ -37,6 +37,15 @@ object NativeVisionBridge {
     // HDR: MTB alignment + Mertens exposure fusion. All inputs and output share one size.
     external fun nativeFuseExposures(inputs: Array<Bitmap>, out: Bitmap): Boolean
 
+    /** Document outline in [bitmap] (ARGB_8888): TL TR BR BL as x,y normalized 0..1, or null. */
+    external fun nativeDetectDocument(bitmap: Bitmap): FloatArray?
+
+    /**
+     * Flattens the outline [cornersPx] (TL TR BR BL, pixels of [src]) into [out], whose size is
+     * the page size, and applies the scan look [mode] (ScanFilter.nativeMode).
+     */
+    external fun nativeWarpDocument(src: Bitmap, cornersPx: FloatArray, out: Bitmap, mode: Int): Boolean
+
     // Portrait: face-seeded GrabCut + guided-filter matte + lens bokeh, applied to [bitmap]
     // in place (PortraitEngine.cpp). [faceBoxes] holds normalized (0..1) {left, top, right,
     // bottom} per face (empty = centered subject); [strength] 1.0 ~ f/2.8 (PortraitAperture).

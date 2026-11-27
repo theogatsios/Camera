@@ -35,6 +35,9 @@ import com.fearmikey.camera.data.engine.gesture.GestureResult
 import com.fearmikey.camera.data.engine.processing.ImageProcessor
 import com.fearmikey.camera.data.engine.processing.NightStacker
 import com.fearmikey.camera.data.repository.MediaSaver
+import com.fearmikey.camera.domain.model.AstroCapabilities
+import com.fearmikey.camera.domain.model.AstroConfig
+import com.fearmikey.camera.domain.model.AstroEvent
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
 import com.fearmikey.camera.domain.model.CameraMode
 import com.fearmikey.camera.domain.model.CapturePipeline
@@ -57,6 +60,7 @@ import kotlin.math.roundToInt
  *  - HDR: deterministic exposure bracket fused with OpenCV Mertens
  *  - RAW+JPEG stills (DNG via [DngCreator])
  *  - Slow motion via a constrained high-speed session + [MediaRecorder]
+ *  - Astro: long manual-exposure interval shooting for star trails ([AstroCapture])
  *
  * The caller ([HybridCaptureEngine]) must release CameraX before calling into
  * this class and restore it afterwards. Callbacks may arrive on a background thread.
@@ -250,6 +254,10 @@ class Camera2Provider(
     fun capture(pipeline: CapturePipeline, onSuccess: (String) -> Unit, onError: (Exception) -> Unit) {
         if (pipeline in setOf(CapturePipeline.VIDEO, CapturePipeline.SLOW_MO, CapturePipeline.TIME_LAPSE)) {
             onError(Exception("Use the record button in video modes."))
+            return
+        }
+        if (pipeline == CapturePipeline.ASTRO) {
+            onError(Exception("Astro sessions start with startAstro."))
             return
         }
         runCapture(onSuccess, onError) { camera, ok, err ->
@@ -465,9 +473,37 @@ class Camera2Provider(
             tap?.let { applyTapMetering(this, chars, it) }
         }
         var frames = 0
+        var failedFrames = 0
+        var lastResult: CaptureResult? = null
+        // Reports once: when AE/AF settle, or when the time is up however results arrive. Some
+        // drivers (Redmi Note 13 Pro 5G on LineageOS) fail the result metadata of these frames,
+        // so onCaptureCompleted may never come; the timer below still ends the warm-up.
+        fun fire(result: CaptureResult?, why: String) {
+            if (!fired.compareAndSet(false, true)) return
+            try {
+                session.stopRepeating()
+            } catch (_: Exception) {
+            }
+            Log.i(TAG, "Warm-up done ($why): $frames frames, $failedFrames failed, ${System.currentTimeMillis() - start} ms")
+            onReady(
+                Meter(
+                    result?.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                    result?.get(CaptureResult.SENSOR_SENSITIVITY),
+                    result?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST),
+                    result?.get(CaptureResult.LENS_FOCUS_DISTANCE),
+                )
+            )
+        }
+        backgroundHandler?.postDelayed({ fire(lastResult, "timer") }, timeout + WARMUP_GRACE_MS)
         session.setRepeatingRequest(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, failure: CaptureFailure) {
+                failedFrames++
+                if (System.currentTimeMillis() - start > timeout) fire(lastResult, "timeout, failed results")
+            }
+
             override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
                 frames++
+                lastResult = result
                 val ae = result[CaptureResult.CONTROL_AE_STATE]
                 val af = result[CaptureResult.CONTROL_AF_STATE]
                 val aeDone = ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
@@ -479,20 +515,7 @@ class Camera2Provider(
                         af == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED))
                 val timedOut = System.currentTimeMillis() - start > timeout
                 if ((frames >= 5 && aeDone && afDone) || timedOut) {
-                    if (fired.compareAndSet(false, true)) {
-                        try {
-                            s.stopRepeating()
-                        } catch (_: Exception) {
-                        }
-                        onReady(
-                            Meter(
-                                result[CaptureResult.SENSOR_EXPOSURE_TIME],
-                                result[CaptureResult.SENSOR_SENSITIVITY],
-                                result[CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST],
-                                result[CaptureResult.LENS_FOCUS_DISTANCE],
-                            )
-                        )
-                    }
+                    fire(result, if (timedOut) "timeout" else "converged")
                 }
             }
         }, backgroundHandler)
@@ -811,7 +834,11 @@ class Camera2Provider(
         val size = pickSize(chars, ImageFormat.JPEG, MAX_HDR_PIXELS)
         val rotation = outputRotation(chars)
         val location = locationProvider()
-        val frames = mutableListOf<Bitmap>()
+        // Frames by bracket index, so a missing one can't shift the order fusion expects.
+        val frames = arrayOfNulls<Bitmap>(HDR_EV_STOPS.size)
+        var received = 0
+        // Merging runs once: when all frames are in, or from the watchdog with what arrived.
+        val finished = AtomicBoolean(false)
 
         val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, HDR_EV_STOPS.size)
         val (texture, warmup) = createWarmupSurface(chars)
@@ -819,35 +846,50 @@ class Camera2Provider(
             reader.close()
             warmup.release()
             texture.release()
-            frames.forEach { it.recycle() }
-            frames.clear()
+            frames.forEach { it?.recycle() }
+            frames.fill(null)
+        }
+
+        // Runs on the background handler thread only.
+        fun mergeAndSave(why: String) {
+            if (!finished.compareAndSet(false, true)) return
+            val got = frames.filterNotNull()
+            Log.i(TAG, "HDR: merging ${got.size}/${HDR_EV_STOPS.size} frames ($why)")
+            try {
+                if (got.isEmpty()) throw Exception("HDR: the camera returned no frames")
+                // All brackets: fuse. Two: fuse those. One: save it as is (better than nothing).
+                val fused = if (got.size >= 2) fuseWithFallback(got) else got[0].copy(Bitmap.Config.ARGB_8888, true)
+                reportProgress(PROGRESS_MERGED)
+                val upright = finishBitmap(rotate(fused, rotation), chars)
+                val uri = mediaSaver.saveJpeg(upright, "HDR", location)
+                upright.recycle()
+                if (uri != null) {
+                    reportProgress(1f)
+                    onSuccess(uri.toString())
+                } else {
+                    onError(Exception("Failed to save HDR photo"))
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "HDR failed", e)
+                onError(e)
+            } finally {
+                cleanup()
+            }
         }
 
         reader.setOnImageAvailableListener({ r ->
             val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
             val bitmap = image.use { decodeJpeg(it) }
-            if (bitmap != null) frames.add(bitmap)
-            // Fusion is the slow part of HDR, so frames only fill part of the ring.
-            reportProgress(PROGRESS_METERED + (HDR_PROGRESS_FRAMES_END - PROGRESS_METERED) * frames.size / HDR_EV_STOPS.size)
-            if (frames.size == HDR_EV_STOPS.size) {
-                try {
-                    val fused = processor.fuseHdrFrames(frames) ?: throw Exception("HDR fusion failed")
-                    reportProgress(PROGRESS_MERGED)
-                    val upright = finishBitmap(rotate(fused, rotation), chars)
-                    val uri = mediaSaver.saveJpeg(upright, "HDR", location)
-                    upright.recycle()
-                    if (uri != null) {
-                        reportProgress(1f)
-                        onSuccess(uri.toString())
-                    } else {
-                        onError(Exception("Failed to save HDR photo"))
-                    }
-                } catch (e: Exception) {
-                    onError(e)
-                } finally {
-                    cleanup()
-                }
+            if (finished.get()) {
+                bitmap?.recycle()
+                return@setOnImageAvailableListener
             }
+            // JPEGs of a burst arrive in request order.
+            if (bitmap != null && received < frames.size) frames[received] = bitmap
+            received++
+            // Fusion is the slow part of HDR, so frames only fill part of the ring.
+            reportProgress(PROGRESS_METERED + (HDR_PROGRESS_FRAMES_END - PROGRESS_METERED) * received / HDR_EV_STOPS.size)
+            if (received >= HDR_EV_STOPS.size) mergeAndSave("all frames")
         }, backgroundHandler)
 
         createSession(camera, listOf(warmup, reader.surface), onConfigured = { session ->
@@ -855,6 +897,7 @@ class Camera2Provider(
                 reportProgress(PROGRESS_METERED)
                 try {
                     val manual = supportsManualSensor(chars) && meter.exposureNs != null && meter.iso != null
+                    Log.i(TAG, "HDR: bursting ${HDR_EV_STOPS.size} frames, ${if (manual) "manual" else "AE compensation"} brackets")
                     val requests = HDR_EV_STOPS.map { ev ->
                         camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                             addTarget(reader.surface)
@@ -874,19 +917,67 @@ class Camera2Provider(
                     }
                     session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
                         override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
-                            onError(Exception("HDR frame capture failed: ${f.reason}"))
-                            cleanup()
+                            // Only a lost image matters: failed metadata with the image captured
+                            // still delivers the JPEG (this driver fails metadata routinely).
+                            Log.w(TAG, "HDR frame failed: reason ${f.reason}, image captured ${f.wasImageCaptured()}")
+                            if (!f.wasImageCaptured()) {
+                                received++
+                                if (received >= HDR_EV_STOPS.size) mergeAndSave("frames lost")
+                            }
+                        }
+
+                        override fun onCaptureBufferLost(s: CameraCaptureSession, r: CaptureRequest, target: Surface, frameNumber: Long) {
+                            Log.w(TAG, "HDR frame buffer lost")
+                            received++
+                            if (received >= HDR_EV_STOPS.size) mergeAndSave("buffer lost")
                         }
                     }, backgroundHandler)
+                    // Never wait out the 30 s capture timeout: merge whatever arrived in time.
+                    val longest = if (manual) HDR_MAX_EXPOSURE_NS / 1_000_000L * HDR_EV_STOPS.size else 0L
+                    backgroundHandler?.postDelayed({ mergeAndSave("watchdog") }, HDR_BURST_TIMEOUT_MS + longest)
                 } catch (e: Exception) {
-                    onError(e)
-                    cleanup()
+                    if (finished.compareAndSet(false, true)) {
+                        onError(e)
+                        cleanup()
+                    }
                 }
             }
         }, onFailed = {
-            onError(Exception("HDR session configuration failed"))
-            cleanup()
+            if (finished.compareAndSet(false, true)) {
+                onError(Exception("HDR session configuration failed"))
+                cleanup()
+            }
         })
+    }
+
+    /**
+     * Fuses HDR brackets, never failing the shot: full size first; if OpenCV runs out of memory
+     * (Mertens needs several hundred MB at 8 MP) at a smaller size; and as a last resort the
+     * normal (middle) exposure on its own, so the user always gets a photo.
+     */
+    private fun fuseWithFallback(frames: List<Bitmap>): Bitmap {
+        val start = System.currentTimeMillis()
+        processor.fuseHdrFrames(frames)?.let {
+            Log.i(TAG, "HDR: fused at full size in ${System.currentTimeMillis() - start} ms")
+            return it
+        }
+        val px = frames[0].width.toLong() * frames[0].height
+        if (px > HDR_FALLBACK_PIXELS) {
+            val scale = Math.sqrt(HDR_FALLBACK_PIXELS.toDouble() / px)
+            val w = (frames[0].width * scale).toInt()
+            val h = (frames[0].height * scale).toInt()
+            val small = frames.map { Bitmap.createScaledBitmap(it, w, h, true) }
+            try {
+                processor.fuseHdrFrames(small)?.let {
+                    Log.w(TAG, "HDR: full-size fusion failed; fused at ${w}x$h in ${System.currentTimeMillis() - start} ms")
+                    return it
+                }
+            } finally {
+                small.forEach { it.recycle() }
+            }
+        }
+        Log.w(TAG, "HDR: fusion failed; saving the normal exposure only")
+        return frames[frames.size / 2].copy(Bitmap.Config.ARGB_8888, true)
     }
 
     /** Sets a manual exposure [ev] stops away from the metered exposure. */
@@ -1134,6 +1225,82 @@ class Camera2Provider(
     }
 
     // ---------------------------------------------------------------------
+    // Astro
+    // ---------------------------------------------------------------------
+
+    /** Session in progress; touched on the main thread (start/stop) and cleared from [AstroCapture]'s thread. */
+    @Volatile private var astro: AstroCapture? = null
+
+    override fun getAstroCapabilities(lensId: String?): AstroCapabilities? {
+        val cameraId = astroCameraId(lensId) ?: return null
+        return AstroCapture.capabilities(cameraManager.getCameraCharacteristics(cameraId))
+    }
+
+    /** Lens scans per main camera id (probing hidden ids is slow-ish and never changes). */
+    private val astroLensCache = java.util.concurrent.ConcurrentHashMap<String, List<com.fearmikey.camera.domain.model.AstroLens>>()
+
+    override fun getAstroLenses(): List<com.fearmikey.camera.domain.model.AstroLens> {
+        val main = findMainCameraId(currentCameraSelector) ?: return emptyList()
+        astroLensCache[main]?.let { return it }
+        return try {
+            AstroCapture.lenses(cameraManager, main).also { astroLensCache[main] = it }
+        } catch (e: Exception) {
+            Log.w(TAG, "Astro lens scan failed", e)
+            emptyList()
+        }
+    }
+
+    /** [lensId] if this device can still open it (it faces the selected way), else the main camera. */
+    private fun astroCameraId(lensId: String?): String? {
+        val main = findMainCameraId(currentCameraSelector) ?: return null
+        if (lensId == null || lensId == main) return main
+        return try {
+            val facing = cameraManager.getCameraCharacteristics(main)[CameraCharacteristics.LENS_FACING]
+            lensId.takeIf { cameraManager.getCameraCharacteristics(it)[CameraCharacteristics.LENS_FACING] == facing }
+        } catch (_: Exception) {
+            null
+        } ?: main
+    }
+
+    /** [onEvent] is called on the Camera2 background thread (HybridCaptureEngine moves it to main). */
+    override fun startAstro(config: AstroConfig, onEvent: (AstroEvent) -> Unit) {
+        if (astro != null) {
+            onEvent(AstroEvent.Finished(0, null, IllegalStateException("An Astro session is already running")))
+            return
+        }
+        startBackgroundThread()
+        val handler = backgroundHandler
+        val cameraId = astroCameraId(config.lensId)
+        if (handler == null || cameraId == null) {
+            onEvent(AstroEvent.Finished(0, null, IllegalStateException("No camera found")))
+            return
+        }
+        closeCamera()
+        val chars = cameraManager.getCameraCharacteristics(cameraId)
+        val session = AstroCapture(
+            context = context,
+            cameraManager = cameraManager,
+            handler = handler,
+            cameraId = cameraId,
+            config = config,
+            // A chosen lens shoots its full field of view; the main camera keeps the viewfinder zoom.
+            zoomRatio = if (cameraId == findCameraId(currentCameraSelector)) currentZoomRatio else 1f,
+            rotation = outputRotation(chars),
+            location = locationProvider(),
+            onEvent = { event ->
+                if (event is AstroEvent.Finished) astro = null
+                onEvent(event)
+            },
+        )
+        astro = session
+        session.start()
+    }
+
+    override fun stopAstro() {
+        astro?.stop()
+    }
+
+    // ---------------------------------------------------------------------
     // Slow motion
     // ---------------------------------------------------------------------
 
@@ -1144,9 +1311,11 @@ class Camera2Provider(
             return
         }
         val timeLapse = currentMode == CameraMode.TIME_LAPSE
+        // Plain video reaches Camera2 only for a lens CameraX can't record from (no profiles).
+        val lensVideo = currentMode == CameraMode.VIDEO
         handler.post {
             val token = ++recordingToken
-            val cameraId = if (timeLapse) findCameraId(currentCameraSelector) else findHighSpeedCamera()
+            val cameraId = if (timeLapse || lensVideo) findCameraId(currentCameraSelector) else findHighSpeedCamera()
             if (cameraId == null) {
                 onError(
                     IllegalStateException(
@@ -1167,6 +1336,7 @@ class Camera2Provider(
                         if (cameraDevice == camera) cameraDevice = null
                     }
                     timeLapse -> setupTimeLapseRecording(camera, token, onSuccess, onError)
+                    lensVideo -> setupLensVideoRecording(camera, token, onSuccess, onError)
                     else -> setupHighSpeedRecording(camera, token, onSuccess, onError)
                 }
             }, { e ->
@@ -1178,8 +1348,13 @@ class Camera2Provider(
         }
     }
 
-    /** MediaRecorder writing silent H.264 at 30 fps into a new pending MediaStore video. */
-    private fun prepareRecorder(prefix: String, chars: CameraCharacteristics, configure: MediaRecorder.() -> Unit): MediaRecorder {
+    /** MediaRecorder writing H.264 at 30 fps (silent unless [withAudio]) into a new pending MediaStore video. */
+    private fun prepareRecorder(
+        prefix: String,
+        chars: CameraCharacteristics,
+        withAudio: Boolean = false,
+        configure: MediaRecorder.() -> Unit,
+    ): MediaRecorder {
         val resolver = context.contentResolver
         val values = mediaSaver.newVideoValues(prefix).apply { put(MediaStore.MediaColumns.IS_PENDING, 1) }
         val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
@@ -1189,9 +1364,17 @@ class Camera2Provider(
         slowMoPfd = pfd
         return MediaRecorder(context).apply {
             mediaRecorder = this
+            // Sources come before the output format; encoders after it.
+            if (withAudio) setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
             setVideoSource(MediaRecorder.VideoSource.SURFACE)
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            if (withAudio) {
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(192_000)
+                setAudioSamplingRate(48_000)
+                setAudioChannels(2)
+            }
             setVideoFrameRate(SlowMotion.PLAYBACK_FPS)
             setOrientationHint(outputRotation(chars))
             locationProvider()?.let { setLocation(it.latitude.toFloat(), it.longitude.toFloat()) }
@@ -1302,6 +1485,55 @@ class Camera2Provider(
                     applyTorch(this, chars)
                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
                     set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+                }.build()
+                session.setRepeatingRequest(request, null, backgroundHandler)
+            }
+        } catch (e: Exception) {
+            abortSlowMo()
+            onError(e)
+        }
+    }
+
+    /**
+     * Ordinary video from a lens CameraX has no recorder profiles for (e.g. an ultra wide):
+     * 30 fps H.264 with sound, at the chosen resolution (4K or 1080p, 16:9, whatever the lens
+     * offers up to that), stabilization as set. Zoom is fixed for the recording.
+     */
+    private fun setupLensVideoRecording(camera: CameraDevice, token: Int, onSuccess: () -> Unit, onError: (Exception) -> Unit) {
+        try {
+            val chars = characteristics(camera)
+            val maxW = if (currentPrefs.videoResolution == com.fearmikey.camera.domain.model.VideoResolution.RES_4K) 3840 else 1920
+            val size = chars[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
+                ?.getOutputSizes(MediaRecorder::class.java)
+                ?.filter { it.width <= maxW && it.width * 9 == it.height * 16 }
+                ?.maxByOrNull { it.width * it.height }
+                ?: Size(1920, 1080)
+            val fpsRange = chars[CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]
+                ?.filter { it.upper == 30 }?.maxByOrNull { it.lower } ?: Range(30, 30)
+            val withAudio = currentPrefs.recordAudio &&
+                androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            Log.i(TAG, "Lens video on ${camera.id}: ${size.width}x${size.height} at $fpsRange, audio $withAudio")
+
+            val recorder = prepareRecorder("VID", chars, withAudio) {
+                setVideoEncodingBitRate(if (size.width >= 3840) 40_000_000 else 16_000_000)
+                setVideoSize(size.width, size.height)
+            }
+            val preview = attachRecordingPreview(size, chars)
+            startRecordingSession(
+                camera, token, recorder, recorder.surface, preview, SessionConfiguration.SESSION_REGULAR,
+                "Lens video", onSuccess, onError,
+            ) { session, targets ->
+                val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                    targets.forEach { addTarget(it) }
+                    applyCommon(this)
+                    applyTorch(this, chars)
+                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                    set(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        if (currentPrefs.videoStabilization) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                        else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+                    )
                 }.build()
                 session.setRepeatingRequest(request, null, backgroundHandler)
             }
@@ -1487,6 +1719,13 @@ class Camera2Provider(
     }
 
     private fun findCameraId(selector: CameraSelector): String? {
+        // A specific rear lens chosen in the lens row (LensSelectors).
+        LensSelectors.idOf(selector)?.let { return it }
+        return findMainCameraId(selector)
+    }
+
+    /** The default camera facing [selector]'s way (the main lens), whatever lens is chosen. */
+    private fun findMainCameraId(selector: CameraSelector): String? {
         val lensFacing = if (selector == CameraSelector.DEFAULT_FRONT_CAMERA) {
             CameraCharacteristics.LENS_FACING_FRONT
         } else {
@@ -1579,6 +1818,11 @@ class Camera2Provider(
     }
 
     override fun unbind() {
+        // The camera thread quits below: an Astro session can't report any more.
+        astro?.let { session ->
+            astro = null
+            backgroundHandler?.post { session.abandon() } ?: session.abandon()
+        }
         // Recording state belongs to the background thread; quitSafely still runs this.
         val handler = backgroundHandler
         if (handler != null) {
@@ -1611,6 +1855,12 @@ class Camera2Provider(
         const val NIGHT_CAPTURE_GAIN = 1.25 // frames slightly brighter than AE; the merge brightens further
         const val MAX_PLAN_GAIN = 4.0 // brightness the sensor couldn't reach, applied in the merge
         const val HDR_MAX_EXPOSURE_NS = 250_000_000L
+        /** HDR burst: after this (plus the bracket exposures), merge the frames that arrived. */
+        const val HDR_BURST_TIMEOUT_MS = 5_000L
+        /** Second HDR fusion attempt (after an out-of-memory failure) at about this many pixels. */
+        const val HDR_FALLBACK_PIXELS = 4_000_000L
+        /** Warm-up ends this long after its limit even if no frame result ever arrives. */
+        const val WARMUP_GRACE_MS = 300L
         const val CAPTURE_TIMEOUT_MS = 30_000L // up to 32 full-resolution frames + merge on slow phones
         // Shutter ring progress per stage (multi-frame captures).
         const val PROGRESS_METERED = 0.08f

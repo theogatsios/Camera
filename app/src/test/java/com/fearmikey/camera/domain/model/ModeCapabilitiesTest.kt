@@ -162,4 +162,37 @@ class ModeCapabilitiesTest {
         assertFalse(c.offersAdjustments)
         assertFalse(c.supportsQuickTake)
     }
+
+    @Test
+    fun astroIsItsOwnCamera2SessionWithoutFlashOrManualRow() {
+        val c = caps(CameraMode.ASTRO, UserPreferences(lightMode = LightMode.FLASH, hdrPhoto = true))
+        assertEquals(CapturePipeline.ASTRO, c.pipeline)
+        assertTrue(c.pipeline.usesCamera2)
+        assertFalse(c.pipeline.showsProcessingOverlay)
+        assertTrue(c.lightModes.isEmpty())
+        assertNull(c.effectiveLightMode)
+        // A start delay keeps the tap's shake out of the first frame.
+        assertTrue(c.supportsTimer)
+        assertFalse(c.supportsQuickTake)
+        // Astro has its own controls (AstroPanel), not the Tune row.
+        assertFalse(c.supportsManualControls)
+        assertFalse(c.offersAdjustments)
+        assertFalse(c.showsMacro)
+        assertFalse(c.showsPhotoOutputSettings)
+    }
+
+    @Test
+    fun scanIsACameraXCaptureWithFlashAndReview() {
+        val c = caps(CameraMode.SCAN, UserPreferences(hdrPhoto = true, lightMode = LightMode.FLASH))
+        assertEquals(CapturePipeline.SCAN, c.pipeline)
+        assertFalse(c.pipeline.usesCamera2)
+        assertFalse(c.pipeline.showsProcessingOverlay)
+        assertEquals(listOf(LightMode.NONE, LightMode.AUTO_FLASH, LightMode.FLASH), c.lightModes)
+        assertEquals(LightMode.FLASH, c.effectiveLightMode)
+        assertFalse(c.hdrPausedByFlash)
+        assertFalse(c.showsPhotoOutputSettings)
+        assertFalse(c.supportsManualControls)
+        assertFalse(c.supportsQuickTake)
+        assertTrue(c.supportsTimer)
+    }
 }

@@ -1,6 +1,8 @@
 package com.fearmikey.camera.ui.camera
 
 import android.net.Uri
+import com.fearmikey.camera.domain.model.AstroCapabilities
+import com.fearmikey.camera.domain.model.AstroSessionState
 import com.fearmikey.camera.domain.model.CaptureType
 import com.fearmikey.camera.domain.model.CameraMode
 import com.fearmikey.camera.domain.model.CapturePipeline
@@ -87,6 +89,18 @@ data class CameraUiState(
     val isScanningImage: Boolean = false,
     /** Slow-motion capture rates of the current camera (CaptureEngine.getSlowMotionFrameRates); empty = none. */
     val slowMotionRates: List<Int> = emptyList(),
+    /** What Astro mode can do on the current lens (CaptureEngine.getAstroCapabilities); null until known. */
+    val astroCapabilities: AstroCapabilities? = null,
+    /** Lenses Astro can shoot with (CaptureEngine.getAstroLenses); empty until known. */
+    val astroLenses: List<com.fearmikey.camera.domain.model.AstroLens> = emptyList(),
+    /** Rear lens photo and video use ([AstroLens.id], one of the public [astroLenses]); null = the main camera. */
+    val rearLensId: String? = null,
+    /** Video on the open lens records through Camera2 (CaptureEngine.videoNeedsCamera2). */
+    val videoViaCamera2: Boolean = false,
+    /** Scan mode's review of the photo just taken (corners, filter, preview); null otherwise. */
+    val scanReview: ScanReview? = null,
+    /** The running Astro session; null when none. The camera (and mode/lens changes) are locked while set. */
+    val astroSession: AstroSessionState? = null,
 ) {
     /**
      * What the current mode, camera and settings support, and which pipeline the next shot
@@ -106,3 +120,29 @@ data class CameraUiState(
     val showsCaptureProgress: Boolean
         get() = capturePipeline?.reportsProgress == true
 }
+
+/** Which page of the scan review is showing. */
+enum class ScanStep {
+    /** The photo with the document outline, whose corners can be dragged. */
+    ADJUST,
+    /** The flattened page with its look, ready to save. */
+    RESULT,
+}
+
+/**
+ * Scan mode review. [source] is the photo (kept in memory, not saved), [corners] the outline
+ * (DocumentQuad layout) and [detectedCorners] what detection found (null if nothing), for
+ * Reset. [preview] is the flattened page at screen size for [corners] and [filter], null while
+ * it renders.
+ */
+@androidx.compose.runtime.Immutable
+data class ScanReview(
+    val source: android.graphics.Bitmap,
+    val corners: FloatArray,
+    val detectedCorners: FloatArray?,
+    val filter: com.fearmikey.camera.domain.model.ScanFilter,
+    val step: ScanStep,
+    val preview: android.graphics.Bitmap? = null,
+    val saving: Boolean = false,
+)
+

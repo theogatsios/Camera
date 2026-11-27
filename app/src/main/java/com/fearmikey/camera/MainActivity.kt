@@ -252,6 +252,12 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onDestroy() {
+        // Release the camera if the activity goes away mid-session (the frames taken are kept).
+        if (::viewModel.isInitialized) viewModel.stopAstroSession()
+        super.onDestroy()
+    }
+
     override fun onStop() {
         super.onStop()
         if (isSecureCamera) {
@@ -410,6 +416,8 @@ fun CameraScreen(
     var showFlashOverlay by remember { mutableStateOf(false) }
     // Manual-controls tool whose dial is open (null = tool row only, zoom row visible).
     var selectedProTool by rememberSaveable { mutableStateOf<ProTool?>(ProTool.EXPOSURE) }
+    /** Open Astro dial (null = only the value chips). */
+    var selectedAstroTool by rememberSaveable { mutableStateOf<com.fearmikey.camera.ui.camera.AstroTool?>(null) }
     
     val systemBarsPadding = WindowInsets.systemBars.asPaddingValues()
     
@@ -477,12 +485,17 @@ fun CameraScreen(
                 onPreviewViewReady = { previewView = it },
                 recordingPreview = {
                     // Camera2 recordings release CameraX: their own live view replaces the PreviewView.
-                    if (CameraModes.isCamera2Video(uiState.currentMode)) {
+                    val lensVideo = uiState.currentMode == CameraMode.VIDEO && uiState.videoViaCamera2
+                    if (CameraModes.isCamera2Video(uiState.currentMode) || lensVideo) {
                         val timeLapse = uiState.currentMode == CameraMode.TIME_LAPSE
                         com.fearmikey.camera.ui.camera.RecordingPreview(
                             previewView = previewView,
                             isRecording = uiState.isRecording,
-                            fallbackText = if (timeLapse) "Recording time lapse\nKeep the phone steady" else "Recording slow motion",
+                            fallbackText = when {
+                                timeLapse -> "Recording time lapse\nKeep the phone steady"
+                                lensVideo -> "Recording"
+                                else -> "Recording slow motion"
+                            },
                             hint = if (timeLapse) "Keep the phone steady" else null,
                             onTarget = { viewModel.setRecordingPreview(it) },
                             modifier = Modifier.fillMaxSize(),
@@ -493,6 +506,13 @@ fun CameraScreen(
                     if (uiState.currentMode == CameraMode.PHOTO && uiState.userPreferences.scanQrCodes) {
                         com.fearmikey.camera.ui.camera.CodeOutlineOverlay(
                             frameFlow = viewModel.codeScanFrame,
+                            previewView = previewView,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    if (uiState.currentMode == CameraMode.SCAN && !uiState.isProcessing && uiState.scanReview == null) {
+                        com.fearmikey.camera.ui.camera.DocumentOverlay(
+                            frameFlow = viewModel.documentFrame,
                             previewView = previewView,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -654,6 +674,7 @@ fun CameraScreen(
                     // Screen flash only when this tap takes a photo right away (not a video
                     // mode, a panorama sweep, a timer start/cancel or a refused tap mid-processing).
                     val photoNow = !tapCaps.isVideo && state.currentMode != CameraMode.PANORAMA &&
+                        state.currentMode != CameraMode.ASTRO &&
                         !state.isProcessing && state.timerCountdown == null &&
                         !(tapCaps.supportsTimer && state.userPreferences.timer != com.fearmikey.camera.domain.model.TimerMode.OFF)
                     viewModel.toggleCapture()
@@ -715,7 +736,36 @@ fun CameraScreen(
                 },
                 onPortraitApertureChange = { viewModel.updatePortraitAperture(it) },
                 zoomLabelScale = uiState.zoomLabelScale,
-                overrideContent = if (!uiState.isProMode || activeProTool == null) null else uiState.capabilities?.let { hw ->
+                // 0.6x / 1x / 2x: lens switching and main-lens zoom in one row. Portrait keeps
+                // its own 1x/2x (no ultra wide), and recording keeps the plain zoom row since the
+                // lens can't change mid-recording.
+                zoomRowOverride = viewModel.rearLenses(uiState).takeIf {
+                    it.isNotEmpty() && !uiState.isFrontCamera && !uiState.isRecording &&
+                        uiState.currentMode != CameraMode.PANORAMA && uiState.currentMode != CameraMode.PORTRAIT
+                }?.let { lenses ->
+                    {
+                        com.fearmikey.camera.ui.camera.LensZoomRow(
+                            lenses = lenses,
+                            rearLensId = uiState.rearLensId,
+                            zoomLevel = { zoomState.value.level },
+                            maxMainZoom = if (uiState.rearLensId == null) uiState.capabilities?.zoomRange?.upper ?: 2f else 2f,
+                            onSelect = { id, zoom -> viewModel.selectLensZoom(id, zoom) },
+                            enabled = !uiState.isProcessing,
+                        )
+                    }
+                },
+                overrideContent = if (uiState.currentMode == CameraMode.ASTRO) {
+                    {
+                        com.fearmikey.camera.ui.camera.AstroPanel(
+                            config = prefs.astro,
+                            capabilities = uiState.astroCapabilities,
+                            lenses = uiState.astroLenses,
+                            selected = selectedAstroTool,
+                            onSelect = { selectedAstroTool = it },
+                            onConfigChange = { viewModel.updateAstroConfig(it) },
+                        )
+                    }
+                } else if (!uiState.isProMode || activeProTool == null) null else uiState.capabilities?.let { hw ->
                     {
                         ProToolControl(
                             tool = activeProTool,
@@ -876,6 +926,28 @@ fun CameraScreen(
                         }
                     }
                 }
+            }
+
+            // Scan mode's review of the shot just taken (flattened page, looks, corners, Save).
+            uiState.scanReview?.let { review ->
+                com.fearmikey.camera.ui.camera.ScanReviewScreen(
+                    review = review,
+                    onCorners = { viewModel.setScanCorners(it) },
+                    onResetCorners = { viewModel.resetScanCorners() },
+                    onFilter = { viewModel.setScanFilter(it) },
+                    onAdjust = { viewModel.adjustScan() },
+                    onDoneAdjusting = { viewModel.finishScanAdjust() },
+                    onRetake = { viewModel.closeScan() },
+                    onSave = { viewModel.saveScan() },
+                )
+            }
+
+            // A running Astro session takes over the whole screen (dark, red, Stop button).
+            uiState.astroSession?.let { session ->
+                com.fearmikey.camera.ui.camera.AstroSessionOverlay(
+                    session = session,
+                    onStop = { viewModel.stopAstroSession() },
+                )
             }
 
             // Background Task Indicator (Top Center)
@@ -1583,6 +1655,8 @@ fun ViewfinderZoomControls(
     zoomLabelScale: Float = 1f,
     /** Shown instead of the zoom row (the open manual-controls dial). */
     overrideContent: (@Composable () -> Unit)? = null,
+    /** Replaces only the zoom buttons (the lens/zoom row), keeping what sits above them. */
+    zoomRowOverride: (@Composable () -> Unit)? = null,
     /** Floats above the zoom row, within thumb reach (the scanned-code chip). */
     aboveContent: @Composable () -> Unit = {},
 ) {
@@ -1612,13 +1686,17 @@ fun ViewfinderZoomControls(
                     onApertureChange = { if (visible) onPortraitApertureChange(it) },
                 )
             }
-            ZoomSwitcher(
-                currentZoom = zoomLevel(),
-                zoomPresets = zoomPresets,
-                onZoomSelected = { if (visible) onZoomChanged(it) },
-                targetZoom = zoomTarget(),
-                labelScale = zoomLabelScale,
-            )
+            if (zoomRowOverride != null) {
+                zoomRowOverride()
+            } else {
+                ZoomSwitcher(
+                    currentZoom = zoomLevel(),
+                    zoomPresets = zoomPresets,
+                    onZoomSelected = { if (visible) onZoomChanged(it) },
+                    targetZoom = zoomTarget(),
+                    labelScale = zoomLabelScale,
+                )
+            }
         }
     }
 }

@@ -8,6 +8,9 @@ import androidx.lifecycle.LifecycleOwner
 import com.fearmikey.camera.data.engine.analysis.CodeScanFrame
 import com.fearmikey.camera.data.engine.analysis.PortraitFaceFrame
 import com.fearmikey.camera.data.engine.gesture.GestureResult
+import com.fearmikey.camera.domain.model.AstroCapabilities
+import com.fearmikey.camera.domain.model.AstroConfig
+import com.fearmikey.camera.domain.model.AstroEvent
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
 import com.fearmikey.camera.domain.model.CameraMode
 import com.fearmikey.camera.domain.model.FlashMode
@@ -30,6 +33,10 @@ class HybridCaptureEngine(
     private var currentPrefs: UserPreferences = UserPreferences()
     private var isFrontCamera = false
     private var slowMoActive = false
+    /** An Astro session owns the camera: CameraX stays released until it finishes. Main thread. */
+    private var astroActive = false
+    /** A bind requested while Astro ran (e.g. the activity resumed), applied when it ends. */
+    private var pendingBind: (() -> Unit)? = null
     private var isProMode = false
     private var proConfig = ProConfig()
     /** Last low-light state from CameraX's scene monitor (drives Auto Night). Main thread. */
@@ -46,6 +53,15 @@ class HybridCaptureEngine(
         cameraSelector: CameraSelector,
         meteringPointProvider: MeteringPointProvider
     ) {
+        if (astroActive) {
+            // Opening CameraX now would take the camera away from the running session.
+            pendingBind = {
+                isFrontCamera = cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA
+                cameraXProvider.bindToLifecycle(lifecycleOwner, surfaceProvider, cameraSelector, meteringPointProvider)
+                camera2Provider.bindToLifecycle(lifecycleOwner, surfaceProvider, cameraSelector, meteringPointProvider)
+            }
+            return
+        }
         isFrontCamera = cameraSelector == CameraSelector.DEFAULT_FRONT_CAMERA
         cameraXProvider.bindToLifecycle(lifecycleOwner, surfaceProvider, cameraSelector, meteringPointProvider)
         camera2Provider.bindToLifecycle(lifecycleOwner, surfaceProvider, cameraSelector, meteringPointProvider)
@@ -106,10 +122,44 @@ class HybridCaptureEngine(
         cameraXProvider.unbind()
         camera2Provider.unbind()
         slowMoActive = false
+        astroActive = false
+        pendingBind = null
+    }
+
+    override fun getAstroCapabilities(lensId: String?): AstroCapabilities? = camera2Provider.getAstroCapabilities(lensId)
+
+    override fun getAstroLenses(): List<com.fearmikey.camera.domain.model.AstroLens> = camera2Provider.getAstroLenses()
+
+    override fun startAstro(config: AstroConfig, onEvent: (AstroEvent) -> Unit) {
+        if (astroActive) {
+            onEvent(AstroEvent.Finished(0, null, IllegalStateException("An Astro session is already running")))
+            return
+        }
+        // Release the device for Camera2, then always give it back to CameraX at the end.
+        cameraXProvider.unbind()
+        astroActive = true
+        camera2Provider.startAstro(config) { event ->
+            onMain {
+                if (event is AstroEvent.Finished && astroActive) {
+                    astroActive = false
+                    val bind = pendingBind
+                    pendingBind = null
+                    if (bind != null) bind() else cameraXProvider.restore()
+                }
+                onEvent(event)
+            }
+        }
+    }
+
+    override val videoNeedsCamera2: Boolean get() = cameraXProvider.videoNeedsCamera2
+
+    override fun stopAstro() {
+        if (astroActive) camera2Provider.stopAstro()
     }
 
     override fun startSlowMoVideo(onSuccess: () -> Unit, onError: (Exception) -> Unit) {
-        if (!com.fearmikey.camera.domain.model.CameraModes.isCamera2Video(currentMode)) {
+        val lensVideo = currentMode == CameraMode.VIDEO && cameraXProvider.videoNeedsCamera2
+        if (!com.fearmikey.camera.domain.model.CameraModes.isCamera2Video(currentMode) && !lensVideo) {
             cameraXProvider.startSlowMoVideo(onSuccess, onError)
             return
         }
@@ -280,4 +330,14 @@ class HybridCaptureEngine(
         cameraXProvider.setOnPortraitFacesListener(listener)
         camera2Provider.setOnPortraitFacesListener(listener)
     }
+
+    // Scan mode runs on CameraX (live analysis + in-memory still).
+    override fun setOnDocumentListener(listener: (com.fearmikey.camera.data.engine.analysis.DocumentFrame) -> Unit) =
+        cameraXProvider.setOnDocumentListener(listener)
+
+    override fun captureDocument(onCaptured: (android.graphics.Bitmap, FloatArray?) -> Unit, onError: (Exception) -> Unit) =
+        cameraXProvider.captureDocument(onCaptured, onError)
+
+    override fun saveDocument(page: android.graphics.Bitmap, onSuccess: (String) -> Unit, onError: (Exception) -> Unit) =
+        cameraXProvider.saveDocument(page, onSuccess, onError)
 }

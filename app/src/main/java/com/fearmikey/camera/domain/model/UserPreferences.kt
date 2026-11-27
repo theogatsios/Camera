@@ -34,6 +34,10 @@ data class UserPreferences(
     val portraitKeepOriginal: Boolean = false,
     /** Slow-motion capture rate (fps); the closest rate the camera offers is used (see [SlowMotion]). */
     val slowMotionFps: Int = SlowMotion.DEFAULT_FPS,
+    /** Astro mode's ISO, shutter, white balance, focus, frame count, gap and RAW setting. */
+    val astro: AstroConfig = AstroConfig(),
+    /** Look of saved scans (Scan mode), the last one chosen in the review. */
+    val scanFilter: ScanFilter = ScanFilter.AUTO,
 ) {
     /** Flash behavior for CameraX captures (Auto Night never fires the flash). */
     val effectiveFlashMode: FlashMode

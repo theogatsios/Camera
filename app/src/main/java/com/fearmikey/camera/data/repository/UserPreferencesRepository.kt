@@ -44,6 +44,17 @@ class UserPreferencesRepository(private val context: Context) {
         val PORTRAIT_APERTURE = floatPreferencesKey("portrait_aperture")
         val PORTRAIT_KEEP_ORIGINAL = booleanPreferencesKey("portrait_keep_original")
         val SLOW_MOTION_FPS = intPreferencesKey("slow_motion_fps")
+        val ASTRO_ISO = intPreferencesKey("astro_iso")
+        val ASTRO_SHUTTER_NS = longPreferencesKey("astro_shutter_ns")
+        /** 0 = auto white balance. */
+        val ASTRO_KELVIN = intPreferencesKey("astro_kelvin")
+        val ASTRO_FOCUS = floatPreferencesKey("astro_focus_diopters")
+        val ASTRO_FRAMES = intPreferencesKey("astro_frames")
+        val ASTRO_GAP_MS = longPreferencesKey("astro_gap_ms")
+        val ASTRO_RAW = booleanPreferencesKey("astro_raw")
+        /** "" = main camera. */
+        val ASTRO_LENS = stringPreferencesKey("astro_lens")
+        val SCAN_FILTER = stringPreferencesKey("scan_filter")
     }
 
     private inline fun <reified T : Enum<T>> enumOr(value: String?, default: T): T =
@@ -98,6 +109,20 @@ class UserPreferencesRepository(private val context: Context) {
                 ),
                 portraitKeepOriginal = preferences[PreferencesKeys.PORTRAIT_KEEP_ORIGINAL] ?: false,
                 slowMotionFps = preferences[PreferencesKeys.SLOW_MOTION_FPS] ?: SlowMotion.DEFAULT_FPS,
+                astro = AstroConfig().let { d ->
+                    AstroConfig(
+                        iso = preferences[PreferencesKeys.ASTRO_ISO] ?: d.iso,
+                        shutterNs = preferences[PreferencesKeys.ASTRO_SHUTTER_NS] ?: d.shutterNs,
+                        kelvin = preferences[PreferencesKeys.ASTRO_KELVIN].let { if (it == null) d.kelvin else it.takeIf { k -> k > 0 } },
+                        focusDiopters = preferences[PreferencesKeys.ASTRO_FOCUS] ?: d.focusDiopters,
+                        frames = preferences[PreferencesKeys.ASTRO_FRAMES] ?: d.frames,
+                        gapMs = preferences[PreferencesKeys.ASTRO_GAP_MS] ?: d.gapMs,
+                        saveRaw = preferences[PreferencesKeys.ASTRO_RAW] ?: d.saveRaw,
+                        lensId = preferences[PreferencesKeys.ASTRO_LENS]?.takeIf { it.isNotEmpty() },
+                    )
+                },
+                scanFilter = preferences[PreferencesKeys.SCAN_FILTER]
+                    ?.let { name -> ScanFilter.entries.firstOrNull { it.name == name } } ?: ScanFilter.AUTO,
             )
         }
 
@@ -201,6 +226,21 @@ class UserPreferencesRepository(private val context: Context) {
         put(PreferencesKeys.PORTRAIT_APERTURE, PortraitAperture.nearest(fNumber))
     suspend fun updatePortraitKeepOriginal(enabled: Boolean) = put(PreferencesKeys.PORTRAIT_KEEP_ORIGINAL, enabled)
     suspend fun updateSlowMotionFps(fps: Int) = put(PreferencesKeys.SLOW_MOTION_FPS, fps)
+
+    suspend fun updateScanFilter(filter: ScanFilter) = put(PreferencesKeys.SCAN_FILTER, filter.name)
+
+    suspend fun updateAstroConfig(config: AstroConfig) {
+        context.dataStore.edit { p ->
+            p[PreferencesKeys.ASTRO_ISO] = config.iso
+            p[PreferencesKeys.ASTRO_SHUTTER_NS] = config.shutterNs
+            p[PreferencesKeys.ASTRO_KELVIN] = config.kelvin ?: 0
+            p[PreferencesKeys.ASTRO_FOCUS] = config.focusDiopters
+            p[PreferencesKeys.ASTRO_FRAMES] = config.frames
+            p[PreferencesKeys.ASTRO_GAP_MS] = config.gapMs
+            p[PreferencesKeys.ASTRO_RAW] = config.saveRaw
+            p[PreferencesKeys.ASTRO_LENS] = config.lensId ?: ""
+        }
+    }
 
     suspend fun updateVideoStabilization(enabled: Boolean) {
         context.dataStore.edit { preferences ->

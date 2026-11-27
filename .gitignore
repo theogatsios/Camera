@@ -17,3 +17,7 @@
 local.properties
 .artifacts/
 /dist
+*.patch
+app/build/
+camera.txt
+hdr*.txt

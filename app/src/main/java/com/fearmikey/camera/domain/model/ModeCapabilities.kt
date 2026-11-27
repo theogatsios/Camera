@@ -23,6 +23,10 @@ enum class CapturePipeline(
     VIDEO(usesCamera2 = false, reportsProgress = false, showsProcessingOverlay = false),
     SLOW_MO(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
     TIME_LAPSE(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
+    /** Astro interval session (CaptureEngine.startAstro): runs until done or stopped, own overlay. */
+    ASTRO(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
+    /** CameraX still kept in memory, flattened and shown for review (CaptureEngine.captureDocument). */
+    SCAN(usesCamera2 = false, reportsProgress = false, showsProcessingOverlay = false),
 }
 
 /**
@@ -111,7 +115,7 @@ data class ModeCapabilities(
                 !rear -> emptyList()
                 CameraModes.isVideo(mode) -> listOf(LightMode.NONE, LightMode.FLASH)
                 mode == CameraMode.PHOTO && staticPipeline != CapturePipeline.RAW_STILL -> LightMode.entries.toList()
-                mode == CameraMode.PORTRAIT -> listOf(LightMode.NONE, LightMode.AUTO_FLASH, LightMode.FLASH)
+                mode == CameraMode.PORTRAIT || mode == CameraMode.SCAN -> listOf(LightMode.NONE, LightMode.AUTO_FLASH, LightMode.FLASH)
                 else -> emptyList()
             }
             val effectiveLightMode = when {
@@ -165,6 +169,8 @@ data class ModeCapabilities(
             CameraMode.VIDEO -> CapturePipeline.VIDEO
             CameraMode.SLOW_MO -> CapturePipeline.SLOW_MO
             CameraMode.TIME_LAPSE -> CapturePipeline.TIME_LAPSE
+            CameraMode.ASTRO -> CapturePipeline.ASTRO
+            CameraMode.SCAN -> CapturePipeline.SCAN
             CameraMode.PHOTO -> when {
                 isFrontCamera -> CapturePipeline.PHOTO
                 prefs.saveMode == ImageSaveMode.RAW_JPEG -> CapturePipeline.RAW_STILL

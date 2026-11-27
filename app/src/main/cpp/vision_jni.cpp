@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -35,12 +36,13 @@ namespace {
 class LockedBitmap {
 public:
     LockedBitmap(JNIEnv* env, jobject bitmap) : mEnv(env), mBitmap(bitmap) {
-        if (AndroidBitmap_getInfo(env, bitmap, &mInfo) < 0) return;
+        if ((mError = AndroidBitmap_getInfo(env, bitmap, &mInfo)) < 0) return;
         if (mInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
-            LOGE("Bitmap must be ARGB_8888");
+            LOGE("Bitmap must be ARGB_8888 (format %d)", static_cast<int>(mInfo.format));
+            mError = -100;
             return;
         }
-        if (AndroidBitmap_lockPixels(env, bitmap, &mPixels) < 0) {
+        if ((mError = AndroidBitmap_lockPixels(env, bitmap, &mPixels)) < 0) {
             mPixels = nullptr;
             return;
         }
@@ -53,6 +55,8 @@ public:
     }
 
     bool ok() const { return mPixels != nullptr; }
+    /** AndroidBitmap result code of the failed step (negative), -100 = wrong format. */
+    int error() const { return mError; }
     cv::Mat& mat() { return mMat; }
 
 private:
@@ -60,6 +64,7 @@ private:
     jobject mBitmap;
     AndroidBitmapInfo mInfo{};
     void* mPixels = nullptr;
+    int mError = 0;
     cv::Mat mMat;
 };
 
@@ -661,6 +666,372 @@ double angleBetween(const cv::Point& s, const cv::Point& f, const cv::Point& e) 
 
 }  // namespace
 
+// ===========================================================================
+// HDR: exposure fusion (used by nativeFuseExposures)
+// ===========================================================================
+
+namespace hdr {
+
+/**
+ * Mertens' per-pixel weight of a float RGB frame in [0, 1]: local contrast (Laplacian),
+ * colour saturation and well-exposedness (closeness to mid-grey), multiplied.
+ */
+cv::Mat mertensWeight(const cv::Mat& img) {
+    cv::Mat gray;
+    cv::cvtColor(img, gray, cv::COLOR_RGB2GRAY);
+    cv::Mat contrast;
+    cv::Laplacian(gray, contrast, CV_32F);
+    contrast = cv::abs(contrast);
+
+    std::vector<cv::Mat> ch;
+    cv::split(img, ch);
+    cv::Mat mean = (ch[0] + ch[1] + ch[2]) / 3.0f;
+    cv::Mat sat = cv::Mat::zeros(img.size(), CV_32F);
+    cv::Mat wellExposed = cv::Mat::ones(img.size(), CV_32F);
+    for (const cv::Mat& c : ch) {
+        cv::Mat d = c - mean;
+        sat += d.mul(d);
+        cv::Mat e = c - 0.5f;
+        e = e.mul(e) * (-1.0f / (2.0f * 0.2f * 0.2f));
+        cv::exp(e, e);
+        wellExposed = wellExposed.mul(e);
+    }
+    cv::sqrt(sat / 3.0f, sat);
+    cv::Mat w = contrast.mul(sat);
+    w = w.mul(wellExposed) + 1e-12f;
+    return w;
+}
+
+/**
+ * Aligns every frame to the middle exposure with whole-pixel MTB shifts, in place, keeping the
+ * full size: edges a shift uncovers repeat their border pixels instead of being cropped away
+ * (cropping made the result a pixel or two smaller than the photo).
+ */
+void alignToMiddle(std::vector<cv::Mat>& rgb8) {
+    const size_t ref = rgb8.size() / 2;
+    cv::Mat refGray;
+    cv::cvtColor(rgb8[ref], refGray, cv::COLOR_RGB2GRAY);
+    cv::Ptr<cv::AlignMTB> mtb = cv::createAlignMTB(6, 4, false);
+    for (size_t i = 0; i < rgb8.size(); ++i) {
+        if (i == ref) continue;
+        cv::Mat gray;
+        cv::cvtColor(rgb8[i], gray, cv::COLOR_RGB2GRAY);
+        const cv::Point shift = mtb->calculateShift(refGray, gray);
+        if (shift == cv::Point(0, 0)) continue;
+        const cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, shift.x, 0, 1, shift.y);
+        cv::Mat moved;
+        cv::warpAffine(rgb8[i], moved, m, rgb8[i].size(), cv::INTER_NEAREST, cv::BORDER_REPLICATE);
+        rgb8[i] = moved;
+    }
+}
+
+/**
+ * acc += w * (src * scale - up), per pixel and channel, in one pass (no temporary images):
+ * adds one frame's pyramid detail at one level, weighted.
+ */
+template <typename T>
+void accumulateDetail(const cv::Mat& src, float scale, const cv::Mat& up, const cv::Mat& w, cv::Mat& acc) {
+    cv::parallel_for_(cv::Range(0, src.rows), [&](const cv::Range& rows) {
+        for (int y = rows.start; y < rows.end; ++y) {
+            const T* s = src.ptr<T>(y);
+            const float* u = up.ptr<float>(y);
+            const float* k = w.ptr<float>(y);
+            float* a = acc.ptr<float>(y);
+            for (int x = 0; x < src.cols; ++x) {
+                const float kx = k[x];
+                const int i = 3 * x;
+                a[i] += kx * (static_cast<float>(s[i]) * scale - u[i]);
+                a[i + 1] += kx * (static_cast<float>(s[i + 1]) * scale - u[i + 1]);
+                a[i + 2] += kx * (static_cast<float>(s[i + 2]) * scale - u[i + 2]);
+            }
+        }
+    });
+}
+
+/**
+ * Fast exposure fusion of aligned 8-bit RGB frames, returning float RGB in about [0, 1].
+ * Full Mertens builds a Laplacian pyramid of every frame at full size, the slow part. Here
+ * Mertens runs on quarter-size frames for the base (which exposure lights each area: the coarse
+ * levels), and only the two finest pyramid levels, the full-resolution detail, are blended at
+ * full size, with the quarter-size weights smoothly upsampled. Same look, a fraction of the work.
+ */
+cv::Mat fuseFast(const std::vector<cv::Mat>& rgb8) {
+    const size_t n = rgb8.size();
+    const cv::Size s0 = rgb8[0].size();
+    std::vector<cv::Mat> g1(n), g2(n), g2x255(n);
+    for (size_t i = 0; i < n; ++i) {
+        cv::Mat half8;
+        cv::pyrDown(rgb8[i], half8);
+        half8.convertTo(g1[i], CV_32FC3, 1.0 / 255.0);
+        cv::pyrDown(g1[i], g2[i]);
+        g2x255[i] = g2[i] * 255.0f;  // MergeMertens expects 0..255 values
+    }
+    const cv::Size s1 = g1[0].size();
+
+    cv::Mat base;
+    cv::createMergeMertens(1.0f, 1.0f, 1.0f)->process(g2x255, base);
+    g2x255.clear();
+
+    std::vector<cv::Mat> w2(n);
+    cv::Mat total = cv::Mat::zeros(g2[0].size(), CV_32F);
+    for (size_t i = 0; i < n; ++i) {
+        w2[i] = mertensWeight(g2[i]);
+        total += w2[i];
+    }
+    for (auto& w : w2) w /= total;
+
+    // Level 1 (half size): base upsampled + each frame's detail, weighted.
+    cv::Mat r1;
+    cv::pyrUp(base, r1, s1);
+    std::vector<cv::Mat> w1(n);
+    for (size_t i = 0; i < n; ++i) {
+        cv::Mat up;
+        cv::pyrUp(g2[i], up, s1);
+        cv::pyrUp(w2[i], w1[i], s1);
+        accumulateDetail<float>(g1[i], 1.0f, up, w1[i], r1);
+    }
+    g2.clear();
+
+    // Level 0 (full size), one frame at a time to keep memory down.
+    cv::Mat r0;
+    cv::pyrUp(r1, r0, s0);
+    r1.release();
+    for (size_t i = 0; i < n; ++i) {
+        cv::Mat up, w0;
+        cv::pyrUp(g1[i], up, s0);
+        cv::pyrUp(w1[i], w0, s0);
+        accumulateDetail<uchar>(rgb8[i], 1.0f / 255.0f, up, w0, r0);
+    }
+    return r0;
+}
+
+}  // namespace hdr
+
+// ===========================================================================
+// Document scanning: outline detection, perspective flattening, the scanned look
+// ===========================================================================
+
+namespace doc {
+
+/** Corners in the order TL, TR, BR, BL (by x+y and x-y, robust for any convex quad). */
+std::array<cv::Point2f, 4> orderCorners(const std::vector<cv::Point2f>& p) {
+    std::array<cv::Point2f, 4> o{};
+    float minSum = FLT_MAX, maxSum = -FLT_MAX, minDiff = FLT_MAX, maxDiff = -FLT_MAX;
+    for (const auto& q : p) {
+        const float s = q.x + q.y, d = q.x - q.y;
+        if (s < minSum) { minSum = s; o[0] = q; }
+        if (s > maxSum) { maxSum = s; o[2] = q; }
+        if (d > maxDiff) { maxDiff = d; o[1] = q; }
+        if (d < minDiff) { minDiff = d; o[3] = q; }
+    }
+    return o;
+}
+
+/** Best 4-corner outline of [contour]: its own polygon, else its convex hull simplified. */
+bool quadOf(const std::vector<cv::Point>& contour, std::vector<cv::Point>& quad) {
+    const double peri = cv::arcLength(contour, true);
+    cv::approxPolyDP(contour, quad, 0.02 * peri, true);
+    if (quad.size() == 4 && cv::isContourConvex(quad)) return true;
+    std::vector<cv::Point> hull;
+    cv::convexHull(contour, hull);
+    const double hullPeri = cv::arcLength(hull, true);
+    for (double eps = 0.02; eps <= 0.08; eps += 0.01) {
+        cv::approxPolyDP(hull, quad, eps * hullPeri, true);
+        if (quad.size() == 4) return cv::isContourConvex(quad);
+        if (quad.size() < 4) return false;
+    }
+    return false;
+}
+
+/**
+ * Finds the largest document-like quadrilateral (a page, a receipt, a card) in an RGBA frame.
+ * Works on a ~640 px copy: edges (Canny on a blurred image, thresholds from the median) and,
+ * for pages that barely differ from the table, a brightness segmentation (Otsu); the largest
+ * convex 4-corner outline covering at least [minArea] of the frame wins. Corners come back
+ * normalized to the frame (0..1), TL TR BR BL.
+ */
+bool detect(const cv::Mat& rgba, std::array<cv::Point2f, 4>& out, double minArea = 0.12) {
+    const double scale = 640.0 / std::max(rgba.cols, rgba.rows);
+    cv::Mat small, gray;
+    cv::resize(rgba, small, cv::Size(), std::min(1.0, scale), std::min(1.0, scale), cv::INTER_AREA);
+    cv::cvtColor(small, gray, cv::COLOR_RGBA2GRAY);
+    cv::GaussianBlur(gray, gray, cv::Size(5, 5), 0);
+    const double frameArea = static_cast<double>(gray.cols) * gray.rows;
+
+    // Median brightness sets the Canny thresholds (works in dim and bright scenes alike).
+    std::vector<uchar> v(gray.begin<uchar>(), gray.end<uchar>());
+    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+    const double med = v[v.size() / 2];
+    // Two edge maps: thresholds from the median brightness, and a sensitive one for a white
+    // page on a light table, where the page border is faint.
+    cv::Mat edges, faint;
+    cv::Canny(gray, edges, std::max(10.0, 0.5 * med), std::max(30.0, 1.2 * med));
+    cv::Canny(gray, faint, 8, 24);
+    const cv::Mat dilateKernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
+    cv::dilate(edges, edges, dilateKernel);
+    cv::dilate(faint, faint, dilateKernel);
+
+    cv::Mat bright;
+    cv::threshold(gray, bright, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+    cv::morphologyEx(bright, bright, cv::MORPH_CLOSE, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(9, 9)));
+
+    double bestArea = minArea * frameArea;
+    std::vector<cv::Point> best;
+    for (const cv::Mat& map : {edges, faint, bright}) {
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(map, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+        for (const auto& c : contours) {
+            if (cv::contourArea(c) < bestArea * 0.8) continue;
+            std::vector<cv::Point> quad;
+            if (!quadOf(c, quad)) continue;
+            const double area = cv::contourArea(quad);
+            // A document lies within the view: outlines running along the frame edge are
+            // lighting gradients or the table, not a page.
+            int onEdge = 0;
+            for (const auto& p : quad) {
+                const bool edge = p.x < 0.015 * gray.cols || p.x > 0.985 * gray.cols ||
+                    p.y < 0.015 * gray.rows || p.y > 0.985 * gray.rows;
+                onEdge += edge ? 1 : 0;
+            }
+            if (onEdge > 1) continue;
+            if (area > bestArea) {
+                bestArea = area;
+                best = quad;
+            }
+        }
+    }
+    if (best.size() != 4) return false;
+    std::vector<cv::Point2f> pts;
+    for (const auto& p : best) pts.emplace_back(p.x / static_cast<float>(gray.cols), p.y / static_cast<float>(gray.rows));
+    out = orderCorners(pts);
+    return true;
+}
+
+/** Flattens the quad [cornersPx] (TL TR BR BL, source pixels) of [src] into [dst] (pre-sized). */
+void warp(const cv::Mat& src, const std::array<cv::Point2f, 4>& cornersPx, cv::Mat& dst) {
+    const float w = static_cast<float>(dst.cols - 1), h = static_cast<float>(dst.rows - 1);
+    const cv::Point2f to[4] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
+    const cv::Mat m = cv::getPerspectiveTransform(cornersPx.data(), to);
+    cv::warpPerspective(src, dst, m, dst.size(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+}
+
+enum Mode { ORIGINAL = 0, ENHANCED = 1, GRAYSCALE = 2, BLACK_WHITE = 3 };
+
+/**
+ * Fills the holes of [mask] in [img] (normalized convolution): each pixel becomes the
+ * Gaussian-weighted mean of the masked pixels around it. [weight] returns how much masked
+ * area was nearby (0 = none).
+ */
+cv::Mat maskedBlur(const cv::Mat& img, const cv::Mat& mask, double sigma, cv::Mat& weight) {
+    cv::Mat masked;
+    img.copyTo(masked);
+    masked.setTo(cv::Scalar::all(0), mask == 0);
+    cv::Mat m;
+    mask.convertTo(m, CV_32F, 1.0 / 255.0);
+    cv::GaussianBlur(masked, masked, cv::Size(), sigma);
+    cv::GaussianBlur(m, weight, cv::Size(), sigma);
+    cv::Mat w3, safe;
+    cv::max(weight, 1e-6f, safe);
+    cv::merge(std::vector<cv::Mat>{safe, safe, safe}, w3);
+    cv::divide(masked, w3, masked);
+    return masked;
+}
+
+/**
+ * Paper colour per pixel: the light falling on the page, with its tint and shadows. Dividing by
+ * it makes the paper evenly white. Learned only from pixels that look like paper (bright for
+ * their surroundings and not strongly coloured), on a ~400 px copy with the ink removed by a
+ * max filter; pictures, logos and dark blocks are bridged from the paper around them, so they
+ * keep their colours instead of being divided away.
+ */
+cv::Mat paperLight(const cv::Mat& rgb32) {
+    const double scale = 400.0 / std::max(rgb32.cols, rgb32.rows);
+    cv::Mat small;
+    cv::resize(rgb32, small, cv::Size(), scale, scale, cv::INTER_AREA);
+    cv::dilate(small, small, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(7, 7)));
+
+    cv::Mat lum;
+    cv::cvtColor(small, lum, cv::COLOR_RGB2GRAY);
+    // Brightest nearby (about a tenth of the page): shadows are smooth, so shaded paper stays
+    // close to it, while a picture is much darker than the paper beside it.
+    cv::Mat envelope;
+    cv::dilate(lum, envelope, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(41, 41)));
+    cv::GaussianBlur(envelope, envelope, cv::Size(), 8);
+    cv::Mat brightEnough = lum > envelope * 0.8f;
+
+    // Saturation (max - min channel): paper is near-neutral (under tinted light, consistently so).
+    std::vector<cv::Mat> ch;
+    cv::split(small, ch);
+    cv::Mat mx, mn, sat;
+    cv::max(ch[0], ch[1], mx); cv::max(mx, ch[2], mx);
+    cv::min(ch[0], ch[1], mn); cv::min(mn, ch[2], mn);
+    sat = mx - mn;
+    const double paperSat = cv::mean(sat, brightEnough)[0];
+    cv::Mat mask = brightEnough & (sat < paperSat + 0.12);
+    if (static_cast<size_t>(cv::countNonZero(mask)) < mask.total() / 20) mask = brightEnough;  // a coloured page
+
+    // Fine detail where paper is close by (local shadows), coarser to bridge larger areas.
+    cv::Mat w1, w2;
+    cv::Mat light = maskedBlur(small, mask, 6, w1);
+    const cv::Mat wide = maskedBlur(small, mask, 30, w2);
+    for (int y = 0; y < light.rows; ++y) {
+        cv::Vec3f* l = light.ptr<cv::Vec3f>(y);
+        const cv::Vec3f* g = wide.ptr<cv::Vec3f>(y);
+        const float* a = w1.ptr<float>(y);
+        for (int x = 0; x < light.cols; ++x) {
+            const float k = std::min(1.0f, a[x] / 0.3f);  // little paper nearby -> trust the wide estimate
+            l[x] = l[x] * k + g[x] * (1.0f - k);
+        }
+    }
+    cv::resize(light, light, rgb32.size(), 0, 0, cv::INTER_LINEAR);
+    cv::max(light, 0.08f, light);
+    return light;
+}
+
+/**
+ * The "scanned" look, in place on RGBA. ENHANCED: even white paper, true colours, deeper ink.
+ * GRAYSCALE: the same in grey. BLACK_WHITE: crisp ink on white with soft (anti-aliased) edges.
+ */
+void enhance(cv::Mat& rgba, int mode) {
+    if (mode == ORIGINAL) return;
+    cv::Mat rgb, f;
+    cv::cvtColor(rgba, rgb, cv::COLOR_RGBA2RGB);
+    rgb.convertTo(f, CV_32FC3, 1.0 / 255.0);
+    cv::Mat light = paperLight(f);
+    cv::divide(f, light, f);  // paper -> ~1.0 in every channel (white balance and shadows at once)
+    light.release();
+
+    if (mode == ENHANCED) {
+        // Paper slightly below clipping keeps a hint of texture; ink pushed down with a gentle curve.
+        f *= 1.03f;
+        cv::min(f, 1.0f, f);
+        cv::pow(f, 1.6f, f);
+        f.convertTo(rgb, CV_8UC3, 255.0);
+        cv::cvtColor(rgb, rgba, cv::COLOR_RGB2RGBA);
+        return;
+    }
+    cv::Mat gray;
+    cv::cvtColor(f, gray, cv::COLOR_RGB2GRAY);
+    cv::min(gray, 1.0f, gray);
+    if (mode == GRAYSCALE) {
+        cv::pow(gray, 1.6f, gray);
+    } else {
+        // Threshold from Otsu on the evened-out page, applied as a steep S-curve, not a hard cut.
+        cv::Mat g8;
+        gray.convertTo(g8, CV_8U, 255.0);
+        cv::Mat tmp;
+        const double t = cv::threshold(g8, tmp, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU) / 255.0;
+        const float thr = static_cast<float>(std::clamp(t, 0.45, 0.85));
+        cv::Mat x = (gray - thr) * (-1.0f / 0.035f);
+        cv::exp(x, x);
+        gray = 1.0f / (1.0f + x);
+    }
+    gray.convertTo(rgb, CV_8U, 255.0);
+    cv::cvtColor(rgb, rgba, cv::COLOR_GRAY2RGBA);
+}
+
+}  // namespace doc
+
 extern "C" {
 
 // ===========================================================================
@@ -780,13 +1151,23 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFuseEx
     if (count < 2) return JNI_FALSE;
 
     try {
+        // Lock the output first: if it can't be written, fail in milliseconds instead of after
+        // seconds of fusion. It stays locked (and so can't be moved or freed) until we return.
+        LockedBitmap out(env, outBitmap);
+        if (!out.ok()) {
+            LOGE("HDR fusion: output bitmap couldn't be locked (error %d)", out.error());
+            return JNI_FALSE;
+        }
         std::vector<cv::Mat> frames;
         frames.reserve(static_cast<size_t>(count));
         for (jsize i = 0; i < count; ++i) {
             jobject bmp = env->GetObjectArrayElement(inputs, i);
             {
                 LockedBitmap in(env, bmp);
-                if (!in.ok()) return JNI_FALSE;
+                if (!in.ok()) {
+                    LOGE("HDR fusion: input bitmap %d couldn't be locked", static_cast<int>(i));
+                    return JNI_FALSE;
+                }
                 cv::Mat rgb;
                 cv::cvtColor(in.mat(), rgb, cv::COLOR_RGBA2RGB);
                 frames.push_back(rgb);
@@ -794,26 +1175,88 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFuseEx
             env->DeleteLocalRef(bmp);
         }
         for (const auto& f : frames) {
-            if (f.size() != frames[0].size()) return JNI_FALSE;
+            if (f.size() != frames[0].size()) {
+                LOGE("HDR fusion: frame sizes differ");
+                return JNI_FALSE;
+            }
         }
+        LOGI("HDR fusion: %d frames of %dx%d", static_cast<int>(count), frames[0].cols, frames[0].rows);
 
-        std::vector<cv::Mat> aligned;
-        cv::createAlignMTB(6, 4, true)->process(frames, aligned);
+        // Whole-pixel alignment to the middle exposure (full size kept), then fast fusion: full
+        // Mertens on quarter-size frames plus full-resolution detail (about 3x faster than
+        // Mertens at full size, same look).
+        hdr::alignToMiddle(frames);
+        cv::Mat fused = hdr::fuseFast(frames);
         frames.clear();
-
-        cv::Mat fused;
-        cv::createMergeMertens(1.0f, 1.0f, 1.0f)->process(aligned, fused);
-        aligned.clear();
 
         cv::Mat rgb8;
         fused.convertTo(rgb8, CV_8UC3, 255.0);
 
-        LockedBitmap out(env, outBitmap);
-        if (!out.ok() || out.mat().size() != rgb8.size()) return JNI_FALSE;
+        if (out.mat().size() != rgb8.size()) {  // not expected any more (alignment keeps the size)
+            LOGI("HDR fusion: result %dx%d, output %dx%d; resizing", rgb8.cols, rgb8.rows,
+                 out.mat().cols, out.mat().rows);
+            cv::resize(rgb8, rgb8, out.mat().size(), 0, 0, cv::INTER_AREA);
+        }
         writeRgbToRgba(rgb8, out.mat());
         return JNI_TRUE;
-    } catch (const cv::Exception& e) {
+    } catch (const std::exception& e) {  // cv::Exception, std::bad_alloc (Mertens is memory-hungry)
         LOGE("HDR fusion failed: %s", e.what());
+        return JNI_FALSE;
+    }
+}
+
+// ===========================================================================
+// Document scanning (Scan mode)
+// ===========================================================================
+
+/** Document outline in [bitmap]: 8 floats (TL TR BR BL, x/y normalized 0..1), or null if none. */
+JNIEXPORT jfloatArray JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeDetectDocument(
+        JNIEnv* env, jobject, jobject bitmap) {
+    LockedBitmap bmp(env, bitmap);
+    if (!bmp.ok()) return nullptr;
+    try {
+        std::array<cv::Point2f, 4> q{};
+        if (!doc::detect(bmp.mat(), q)) return nullptr;
+        jfloat v[8];
+        for (int i = 0; i < 4; ++i) {
+            v[2 * i] = q[i].x;
+            v[2 * i + 1] = q[i].y;
+        }
+        jfloatArray out = env->NewFloatArray(8);
+        if (out) env->SetFloatArrayRegion(out, 0, 8, v);
+        return out;
+    } catch (const std::exception& e) {
+        LOGE("Document detection failed: %s", e.what());
+        return nullptr;
+    }
+}
+
+/**
+ * Flattens the quad [cornersPx] (TL TR BR BL, pixels of [src]) into [out], whose size is the
+ * page size, then applies the scan look [mode] (doc::Mode) in place.
+ */
+JNIEXPORT jboolean JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeWarpDocument(
+        JNIEnv* env, jobject, jobject src, jfloatArray cornersPx, jobject outBitmap, jint mode) {
+    if (env->GetArrayLength(cornersPx) < 8) return JNI_FALSE;
+    jfloat c[8];
+    env->GetFloatArrayRegion(cornersPx, 0, 8, c);
+    LockedBitmap in(env, src);
+    LockedBitmap out(env, outBitmap);
+    if (!in.ok() || !out.ok()) {
+        LOGE("Document warp: bitmap couldn't be locked (%d, %d)", in.error(), out.error());
+        return JNI_FALSE;
+    }
+    try {
+        const std::array<cv::Point2f, 4> px = {
+            cv::Point2f(c[0], c[1]), cv::Point2f(c[2], c[3]), cv::Point2f(c[4], c[5]), cv::Point2f(c[6], c[7])};
+        cv::Mat& dst = out.mat();
+        doc::warp(in.mat(), px, dst);
+        doc::enhance(dst, mode);
+        return JNI_TRUE;
+    } catch (const std::exception& e) {
+        LOGE("Document warp failed: %s", e.what());
         return JNI_FALSE;
     }
 }

@@ -91,6 +91,10 @@ class CameraViewModel(
     private val _portraitFaces = MutableStateFlow(PortraitFaceFrame.EMPTY)
     val portraitFaces: StateFlow<PortraitFaceFrame> = _portraitFaces.asStateFlow()
 
+    /** Scan mode's live document outline (separate from [uiState]: it updates ~15 times a second). */
+    private val _documentFrame = MutableStateFlow(com.fearmikey.camera.data.engine.analysis.DocumentFrame.EMPTY)
+    val documentFrame: StateFlow<com.fearmikey.camera.data.engine.analysis.DocumentFrame> = _documentFrame.asStateFlow()
+
     private var sensorManager: SensorManager? = null
     private var rotationSensor: Sensor? = null
     
@@ -142,6 +146,7 @@ class CameraViewModel(
         }
         captureEngine.setOnCodeScanListener { frame -> onCodeScanFrame(frame) }
         captureEngine.setOnPortraitFacesListener { frame -> _portraitFaces.value = frame }
+        captureEngine.setOnDocumentListener { frame -> _documentFrame.value = frame }
     }
 
     private fun onCodeScanFrame(frame: CodeScanFrame) {
@@ -247,15 +252,28 @@ class CameraViewModel(
         }
         // Off the main thread: the first lookup per camera reads every camera's characteristics.
         viewModelScope.launch {
+            val lensId = _uiState.value.userPreferences.astro.lensId
+            val (lenses, astroCaps) = withContext(Dispatchers.Default) {
+                captureEngine.getAstroLenses() to captureEngine.getAstroCapabilities(lensId)
+            }
+            _uiState.update { it.copy(astroLenses = lenses, astroCapabilities = astroCaps) }
+        }
+        viewModelScope.launch {
             val slowMotionRates = withContext(Dispatchers.Default) { captureEngine.getSlowMotionFrameRates() }
             if (slowMotionRates != _uiState.value.slowMotionRates) {
                 _uiState.update { it.copy(slowMotionRates = slowMotionRates) }
                 showSlowMotionHint()
             }
         }
+        if (captureEngine.videoNeedsCamera2 != _uiState.value.videoViaCamera2) {
+            _uiState.update { it.copy(videoViaCamera2 = captureEngine.videoNeedsCamera2) }
+        }
         if (pendingDefaultZoom && capabilities != null) {
             pendingDefaultZoom = false
-            applyZoom(zoomPolicy().defaultRatio)
+            // A lens-row button may ask for a zoom on the lens it just opened (main lens "2x").
+            val requested = pendingLensZoom
+            pendingLensZoom = null
+            applyZoom(requested?.let { zoomPolicy().clamp(it) } ?: zoomPolicy().defaultRatio)
         }
         if (quickTakePending) {
             quickTakePending = false
@@ -411,7 +429,7 @@ class CameraViewModel(
     fun setShowSettingsSheet(show: Boolean) {
         // Settings can rebind the camera, which would end a recording or a sweep.
         val state = _uiState.value
-        if (show && (state.isRecording || state.isPanoramaCapturing)) return
+        if (show && (state.isRecording || state.isPanoramaCapturing || state.astroSession != null)) return
         _uiState.update { it.copy(showSettingsSheet = show) }
     }
 
@@ -426,11 +444,7 @@ class CameraViewModel(
         currentLifecycleOwner = lifecycleOwner
         currentSurfaceProvider = surfaceProvider
         
-        val selector = if (_uiState.value.isFrontCamera) {
-            CameraSelector.DEFAULT_FRONT_CAMERA
-        } else {
-            CameraSelector.DEFAULT_BACK_CAMERA
-        }
+        val selector = selectorFor(_uiState.value.isFrontCamera)
         
         currentMeteringPointProvider = meteringPointProvider
         // Capabilities are refreshed in onCameraReady() once binding completes.
@@ -441,7 +455,7 @@ class CameraViewModel(
 
     fun toggleCamera() {
         val state = _uiState.value
-        if (state.isRecording || state.isProcessing || state.isPanoramaCapturing) return
+        if (state.isRecording || state.isProcessing || state.isPanoramaCapturing || state.astroSession != null) return
         val nextIsFront = !_uiState.value.isFrontCamera
         zoomJob?.cancel()
         zoomJob = null
@@ -455,12 +469,66 @@ class CameraViewModel(
         val surfaceProvider = currentSurfaceProvider
         
         if ((lifecycleOwner != null) && (surfaceProvider != null)) {
-            val selector = if (nextIsFront) {
-                CameraSelector.DEFAULT_FRONT_CAMERA
-            } else {
-                CameraSelector.DEFAULT_BACK_CAMERA
-            }
+            val selector = selectorFor(nextIsFront)
             captureEngine.bindToLifecycle(lifecycleOwner, surfaceProvider, selector, currentMeteringPointProvider)
+        }
+    }
+
+    /** Front camera, the chosen rear lens, or the default back camera. */
+    private fun selectorFor(front: Boolean): CameraSelector {
+        if (front) return CameraSelector.DEFAULT_FRONT_CAMERA
+        val state = _uiState.value
+        val lens = state.astroLenses.firstOrNull { it.id == state.rearLensId && it.isPublic && it.zoom != 1f }
+        return lens?.let { com.fearmikey.camera.data.engine.LensSelectors.forId(it.id, it.zoom) }
+            ?: CameraSelector.DEFAULT_BACK_CAMERA
+    }
+
+    /**
+     * Rear lenses photo and video can switch between (the lens row): the ones Android lists for
+     * apps, without the low-resolution macro. Empty when there is only one.
+     */
+    fun rearLenses(state: CameraUiState): List<com.fearmikey.camera.domain.model.AstroLens> =
+        state.astroLenses.filter { it.isPublic && !it.isMacro }.takeIf { it.size > 1 }.orEmpty()
+
+    /**
+     * One button of the lens/zoom row: [lensId] null = the main lens, at [zoom] (1x, 2x).
+     * Switches lens if needed and glides to the zoom once that lens is open.
+     */
+    fun selectLensZoom(lensId: String?, zoom: Float) {
+        val state = _uiState.value
+        val main = state.astroLenses.firstOrNull { it.zoom == 1f && !it.isMacro }?.id
+        val target = lensId?.takeIf { it != main }
+        if (target == state.rearLensId) {
+            animateZoomTo(zoom)
+            return
+        }
+        pendingLensZoom = zoom
+        selectRearLens(target)
+        // Switching was refused (busy): don't leave the zoom for some later bind.
+        if (_uiState.value.rearLensId != target) pendingLensZoom = null
+    }
+
+    /**
+     * Switches photo and video to another rear lens (ultra wide, macro...): CameraX rebinds to
+     * that camera, which opens at its full view. The main lens is the default back camera.
+     */
+    fun selectRearLens(lensId: String?) {
+        val state = _uiState.value
+        if (state.isFrontCamera || state.isRecording || state.isProcessing || state.isPanoramaCapturing ||
+            state.astroSession != null
+        ) return
+        val main = state.astroLenses.firstOrNull { it.zoom == 1f && !it.isMacro }?.id
+        val next = lensId?.takeIf { it != main }
+        if (next == state.rearLensId) return
+        zoomJob?.cancel()
+        zoomJob = null
+        _uiState.update { it.copy(rearLensId = next) }
+        _zoomState.value = ZoomUiState()
+        pendingDefaultZoom = true
+        val owner = currentLifecycleOwner
+        val surface = currentSurfaceProvider
+        if (owner != null && surface != null) {
+            captureEngine.bindToLifecycle(owner, surface, selectorFor(false), currentMeteringPointProvider)
         }
     }
 
@@ -485,11 +553,12 @@ class CameraViewModel(
 
     /** Back switches modes (see [onBack]) rather than leaving: not in Photo, and nothing running. */
     fun handlesBack(state: CameraUiState): Boolean =
-        state.currentMode != CameraMode.PHOTO && !state.isRecording && !state.isPanoramaCapturing && !state.isProcessing
+        state.currentMode != CameraMode.PHOTO && !state.isRecording && !state.isPanoramaCapturing && !state.isProcessing &&
+            state.astroSession == null && state.scanReview == null
 
     private fun switchCaptureType(type: CaptureType, nextMode: CameraMode) {
         val state = _uiState.value
-        if (state.isRecording || state.isPanoramaCapturing) return
+        if (state.isRecording || state.isPanoramaCapturing || state.astroSession != null) return
         if (state.captureType == type && state.currentMode == nextMode) return
         if (nextMode in CameraModes.photo) lastPhotoMode = nextMode
         _uiState.update {
@@ -506,7 +575,9 @@ class CameraViewModel(
     }
 
     fun setMode(mode: CameraMode) {
-        if (_uiState.value.isRecording || _uiState.value.isPanoramaCapturing) return
+        if (_uiState.value.isRecording || _uiState.value.isPanoramaCapturing || _uiState.value.astroSession != null ||
+            _uiState.value.scanReview != null
+        ) return
         val previous = _uiState.value.currentMode
         if (mode == previous) return
         if (mode in CameraModes.photo) lastPhotoMode = mode
@@ -517,6 +588,23 @@ class CameraViewModel(
         resetPerModeState()
         enforceModeCapabilities()
         showSlowMotionHint()
+        applyModeLens(mode)
+    }
+
+    /**
+     * Panorama stitching assumes the main lens; Astro frames with the lens chosen for it (when
+     * photo/video can open it). Other modes keep the lens picked in the lens row.
+     */
+    private fun applyModeLens(mode: CameraMode) {
+        when (mode) {
+            CameraMode.PANORAMA -> selectRearLens(null)
+            CameraMode.ASTRO -> {
+                val id = _uiState.value.userPreferences.astro.lensId
+                val lens = _uiState.value.astroLenses.firstOrNull { it.id == id }
+                selectRearLens(lens?.id?.takeIf { lens.isPublic })
+            }
+            else -> Unit
+        }
     }
 
     /**
@@ -609,8 +697,15 @@ class CameraViewModel(
 
     /** Apply the mode's starting zoom once the camera reports its capabilities. */
     private var pendingDefaultZoom = true
+    /** Zoom to apply once the lens chosen in the lens row has opened (instead of the default). */
+    private var pendingLensZoom: Float? = null
 
     fun takePicture() {
+        // The shutter (or volume key) ends a running Astro session.
+        if (_uiState.value.astroSession != null) {
+            stopAstroSession()
+            return
+        }
         if (timerJob != null) {
             cancelTimer()
             return
@@ -662,9 +757,17 @@ class CameraViewModel(
             handlePanoramaCapture()
             return
         }
+        if (_uiState.value.currentMode == CameraMode.ASTRO) {
+            startAstroSession()
+            return
+        }
 
         // One capture at a time (shutter, volume key, palm timer).
         if (_uiState.value.isProcessing) return
+        if (_uiState.value.currentMode == CameraMode.SCAN) {
+            captureScan()
+            return
+        }
         // Snapshot the pipeline now: the scene state may change while the burst runs.
         _uiState.update { it.copy(isProcessing = true, capturePipeline = it.modeCaps.pipeline, captureProgress = 0f) }
         captureEngine.playShutterSound()
@@ -684,6 +787,269 @@ class CameraViewModel(
                 showMessage("Capture failed")
             }
         )
+    }
+
+    // ---------------------------------------------------------------------
+    // Scan
+    // ---------------------------------------------------------------------
+
+    private var scanPreviewJob: Job? = null
+
+    /**
+     * Scan mode shutter: the photo stays in memory and opens the review. With a document found
+     * it goes straight to the flattened page (like the stock camera); without, to the corner
+     * editor with a default outline to drag into place.
+     */
+    private fun captureScan() {
+        // The volume key still reaches here while the review is open: one scan at a time.
+        if (_uiState.value.scanReview != null) return
+        _uiState.update { it.copy(isProcessing = true, capturePipeline = CapturePipeline.SCAN) }
+        captureEngine.playShutterSound()
+        captureEngine.captureDocument(
+            onCaptured = { photo, corners ->
+                val filter = _uiState.value.userPreferences.scanFilter
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        capturePipeline = null,
+                        scanReview = ScanReview(
+                            source = photo,
+                            corners = corners ?: DocumentQuad.DEFAULT,
+                            detectedCorners = corners,
+                            filter = filter,
+                            step = if (corners != null) ScanStep.RESULT else ScanStep.ADJUST,
+                        ),
+                    )
+                }
+                if (corners != null) renderScanPreview() else showMessage("No document found. Drag the corners into place", 3500)
+            },
+            onError = { error ->
+                android.util.Log.e("CameraViewModel", "Scan capture failed", error)
+                _uiState.update { it.copy(isProcessing = false, capturePipeline = null) }
+                showMessage("Capture failed")
+            },
+        )
+    }
+
+    /** Corner drag in the review (already checked to be a valid outline). */
+    fun setScanCorners(corners: FloatArray) {
+        _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(corners = corners)) }
+    }
+
+    /** Back to the detected outline, or the default one if nothing was detected. */
+    fun resetScanCorners() {
+        _uiState.update { s ->
+            s.copy(scanReview = s.scanReview?.let { it.copy(corners = it.detectedCorners ?: DocumentQuad.DEFAULT) })
+        }
+    }
+
+    fun setScanFilter(filter: ScanFilter) {
+        val review = _uiState.value.scanReview ?: return
+        if (review.filter == filter) return
+        _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(filter = filter, preview = null)) }
+        viewModelScope.launch { userPreferencesRepository.updateScanFilter(filter) }
+        renderScanPreview()
+    }
+
+    /** From the page to the corner editor. */
+    fun adjustScan() {
+        scanPreviewJob?.cancel()
+        _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(step = ScanStep.ADJUST)) }
+    }
+
+    /** From the corner editor to the flattened page. */
+    fun finishScanAdjust() {
+        _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(step = ScanStep.RESULT, preview = null)) }
+        renderScanPreview()
+    }
+
+    /** Discards the photo (nothing was saved) and returns to the viewfinder. */
+    fun closeScan() {
+        scanPreviewJob?.cancel()
+        _uiState.update { it.copy(scanReview = null) }
+    }
+
+    /** Flattens at full resolution, saves, and returns to the viewfinder. */
+    fun saveScan() {
+        val review = _uiState.value.scanReview ?: return
+        if (review.saving) return
+        scanPreviewJob?.cancel()
+        _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(saving = true)) }
+        viewModelScope.launch {
+            val page = withContext(Dispatchers.Default) {
+                com.fearmikey.camera.data.engine.processing.DocumentScanner.render(review.source, review.corners, review.filter)
+            }
+            if (page == null) {
+                _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(saving = false)) }
+                showMessage("Couldn't process the scan")
+                return@launch
+            }
+            captureEngine.saveDocument(
+                page,
+                onSuccess = { uri ->
+                    page.recycle()
+                    _uiState.update { it.copy(scanReview = null, lastCapturedUri = uri.toUri()) }
+                    showMessage("Scan saved")
+                    viewModelScope.launch {
+                        delay(500.milliseconds)
+                        refreshThumbnail()
+                    }
+                },
+                onError = { error ->
+                    page.recycle()
+                    android.util.Log.e("CameraViewModel", "Saving the scan failed", error)
+                    _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(saving = false)) }
+                    showMessage("Couldn't save the scan")
+                },
+            )
+        }
+    }
+
+    /** Renders the page at screen size for the current corners and filter (the latest wins). */
+    private fun renderScanPreview() {
+        scanPreviewJob?.cancel()
+        val review = _uiState.value.scanReview ?: return
+        scanPreviewJob = viewModelScope.launch {
+            val page = withContext(Dispatchers.Default) {
+                com.fearmikey.camera.data.engine.processing.DocumentScanner.render(
+                    review.source, review.corners, review.filter, maxPixels = SCAN_PREVIEW_PIXELS,
+                )
+            }
+            _uiState.update { s ->
+                val current = s.scanReview
+                // Still the same photo, outline and look: show it.
+                if (page != null && current != null && current.source === review.source &&
+                    current.corners === review.corners && current.filter == review.filter
+                ) s.copy(scanReview = current.copy(preview = page)) else s
+            }
+            if (page == null && _uiState.value.scanReview?.source === review.source) showMessage("Couldn't process the scan")
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Astro
+    // ---------------------------------------------------------------------
+
+    /** Saves the Astro settings (clamped to what the lens can do, when known). */
+    fun updateAstroConfig(config: AstroConfig) {
+        val previous = _uiState.value.userPreferences.astro
+        if (config.lensId != previous.lensId) {
+            selectAstroLens(config)
+            return
+        }
+        val caps = _uiState.value.astroCapabilities
+        val next = caps?.let { config.clampedTo(it).copy(saveRaw = config.saveRaw) } ?: config
+        // Optimistic, so dials follow the finger without waiting for DataStore.
+        _uiState.update { it.copy(userPreferences = it.userPreferences.copy(astro = next)) }
+        viewModelScope.launch { userPreferencesRepository.updateAstroConfig(next) }
+    }
+
+    private var astroLensJob: Job? = null
+
+    /**
+     * Switches the Astro lens: its own limits (e.g. a shorter maximum shutter) are loaded, and the
+     * viewfinder zooms to roughly that field of view so the framing matches. Settings are not
+     * clamped here, so going back to the main lens keeps a long shutter; the session clamps.
+     */
+    private fun selectAstroLens(config: AstroConfig) {
+        _uiState.update { it.copy(userPreferences = it.userPreferences.copy(astro = config)) }
+        viewModelScope.launch { userPreferencesRepository.updateAstroConfig(config) }
+        // The viewfinder follows: the same lens when photo/video can open it, else the main
+        // camera zoomed to about that view.
+        val lens = _uiState.value.astroLenses.firstOrNull { it.id == config.lensId }
+        when {
+            lens == null -> selectRearLens(null)
+            lens.isPublic -> selectRearLens(lens.id)
+            else -> {
+                selectRearLens(null)
+                if (!lens.isMacro) setZoom(lens.zoom)
+            }
+        }
+        astroLensJob?.cancel()
+        astroLensJob = viewModelScope.launch {
+            val caps = withContext(Dispatchers.Default) { captureEngine.getAstroCapabilities(config.lensId) }
+            _uiState.update { it.copy(astroCapabilities = caps) }
+        }
+    }
+
+    private fun startAstroSession() {
+        val state = _uiState.value
+        if (state.astroSession != null) return
+        val caps = state.astroCapabilities
+        if (caps == null) {
+            showMessage("Camera not ready yet")
+            return
+        }
+        if (!caps.manualSensor) {
+            showMessage("This camera doesn't allow manual exposure", durationMs = 4000)
+            return
+        }
+        val config = state.userPreferences.astro.clampedTo(caps)
+        _uiState.update {
+            it.copy(
+                astroSession = AstroSessionState(
+                    config,
+                    startedAtElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                    extendedExposure = caps.isExtended(config.shutterNs),
+                )
+            )
+        }
+        captureEngine.startAstro(config) { event -> onAstroEvent(event) }
+    }
+
+    /** Ends the session after the frames taken so far (the exposure in progress is dropped). */
+    fun stopAstroSession() {
+        val session = _uiState.value.astroSession ?: return
+        if (session.phase == AstroPhase.STOPPING) return
+        _uiState.update { it.copy(astroSession = it.astroSession?.copy(phase = AstroPhase.STOPPING)) }
+        captureEngine.stopAstro()
+    }
+
+    private fun onAstroEvent(event: AstroEvent) {
+        if (event is AstroEvent.Finished) {
+            _uiState.update { it.copy(astroSession = null) }
+            val n = event.framesSaved
+            val frames = if (n == 1) "1 frame" else "$n frames"
+            when {
+                // Astro shows no hints or summaries: errors only (the thumbnail shows the last frame).
+                event.error != null && n > 0 -> showMessage("Stopped: ${event.error.message}. $frames saved in ${event.folder}", 6000)
+                event.error != null -> showMessage(event.error.message ?: "Astro session failed", 5000)
+            }
+            if (n > 0) viewModelScope.launch {
+                delay(500.milliseconds)
+                refreshThumbnail()
+            }
+            return
+        }
+        _uiState.update { state ->
+            val s = state.astroSession ?: return@update state
+            val stopping = s.phase == AstroPhase.STOPPING
+            when (event) {
+                is AstroEvent.Started -> state.copy(astroSession = s.copy(folder = event.folder, config = event.config))
+                is AstroEvent.Exposing -> state.copy(
+                    astroSession = s.copy(
+                        phase = if (stopping) s.phase else AstroPhase.EXPOSING,
+                        currentFrame = event.frame,
+                        exposureStartedAtElapsedMs = event.atElapsedMs,
+                    )
+                )
+                is AstroEvent.Waiting -> state.copy(
+                    astroSession = s.copy(
+                        phase = if (stopping) s.phase else AstroPhase.WAITING,
+                        waitUntilElapsedMs = event.untilElapsedMs,
+                    )
+                )
+                is AstroEvent.Saved -> state.copy(
+                    astroSession = s.copy(
+                        framesSaved = s.framesSaved + 1,
+                        lastExposureNs = event.exposureNs ?: s.lastExposureNs,
+                        lastIso = event.iso ?: s.lastIso,
+                    ),
+                    lastCapturedUri = event.uri.toUri(),
+                )
+                is AstroEvent.Finished -> state
+            }
+        }
     }
 
     private fun handlePanoramaCapture() {
@@ -1266,6 +1632,8 @@ class CameraViewModel(
     }
 
     private companion object {
+        /** Scan review previews: screen-sized, fast to flatten. */
+        const val SCAN_PREVIEW_PIXELS = 2_500_000L
         /** Beyond this elevation the phone counts as pointing up/down: no horizon or orientation change. */
         const val FLAT_ANGLE_DEG = 60f
         /** Roll must pass 45 + 10 degrees before the UI orientation flips. */

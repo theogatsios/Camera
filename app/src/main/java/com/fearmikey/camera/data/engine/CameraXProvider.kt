@@ -75,6 +75,7 @@ class CameraXProvider(
     private var lowLightListener: ((Boolean) -> Unit)? = null
     private var codeScanListener: ((CodeScanFrame) -> Unit)? = null
     private var portraitFacesListener: ((PortraitFaceFrame) -> Unit)? = null
+    private var documentListener: ((com.fearmikey.camera.data.engine.analysis.DocumentFrame) -> Unit)? = null
     @Volatile private var isLowLight = false
     private var lowLightFrameCounter = 0
     private var lowLightPending = 0
@@ -182,6 +183,7 @@ class CameraXProvider(
         val codes: Boolean,
         val portraitFaces: Boolean,
         val panorama: Boolean,
+        val documents: Boolean = false,
     )
 
     private fun specFor(
@@ -212,6 +214,7 @@ class CameraXProvider(
             codes = currentPrefs.scanQrCodes && currentMode == CameraMode.PHOTO,
             portraitFaces = currentMode == CameraMode.PORTRAIT,
             panorama = currentMode == CameraMode.PANORAMA,
+            documents = currentMode == CameraMode.SCAN,
         )
     }
 
@@ -275,10 +278,12 @@ class CameraXProvider(
         val wantGesture = spec.gesture
         val wantCodes = spec.codes
         val wantPortraitFaces = spec.portraitFaces
+        val wantDocuments = spec.documents
         // A new analyzer starts with an empty "recent codes" set, so clear the UI too.
         codeScanListener?.let { l -> mainExecutor.execute { l(CodeScanFrame.EMPTY) } }
         portraitFacesListener?.let { l -> mainExecutor.execute { l(PortraitFaceFrame.EMPTY) } }
-        if (wantGesture || wantCodes || wantPortraitFaces) {
+        documentListener?.let { l -> mainExecutor.execute { l(com.fearmikey.camera.data.engine.analysis.DocumentFrame.EMPTY) } }
+        if (wantGesture || wantCodes || wantPortraitFaces || wantDocuments) {
             gestureAnalyzer?.close()
             val gesture = if (wantGesture) {
                 GestureAnalyzer(deviceRotation = ::gestureDeviceRotation) { result -> gestureListener?.invoke(result) }
@@ -290,11 +295,15 @@ class CameraXProvider(
             val portraitFaces = if (wantPortraitFaces) PortraitFaceAnalyzer { frame ->
                 mainExecutor.execute { portraitFacesListener?.invoke(frame) }
             } else null
-            val analyzer = FrameAnalysisRouter(gesture, codes, portraitFaces)
+            val documents = if (wantDocuments) com.fearmikey.camera.data.engine.analysis.DocumentAnalyzer { frame ->
+                mainExecutor.execute { documentListener?.invoke(frame) }
+            } else null
+            val analyzer = FrameAnalysisRouter(gesture, codes, portraitFaces, documents)
             // QR codes and barcodes need the pixels; so does the palm timer for people a few
             // meters away (it only processes crops around the face, so the cost stays low).
             val analysisSize = when {
                 wantCodes -> android.util.Size(1280, 720)
+                wantDocuments -> android.util.Size(1280, 960)
                 wantGesture -> android.util.Size(1280, 960)
                 else -> android.util.Size(640, 480)
             }
@@ -345,7 +354,11 @@ class CameraXProvider(
                 .also { it.setAnalyzer(analysisExecutor, analyzer) }
         }
 
-        videoCapture = if (spec.video) {
+        // Some lenses (the Redmi Note 13 Pro 5G ultra wide) have no recorder profiles, so CameraX
+        // can't record from them at all and binding VideoCapture would fail the whole session.
+        // Then the preview binds without it and HybridCaptureEngine records through Camera2.
+        lensVideoViaCamera2 = spec.video && LensSelectors.idOf(cameraSelector) != null && !lensHasRecorderQualities(provider, cameraSelector)
+        videoCapture = if (spec.video && !lensVideoViaCamera2) {
             val qualitySelector = when (spec.videoResolution) {
                 com.fearmikey.camera.domain.model.VideoResolution.RES_4K ->
                     QualitySelector.from(Quality.UHD, FallbackStrategy.lowerQualityThan(Quality.UHD))
@@ -418,6 +431,22 @@ class CameraXProvider(
             cameraReadyListener?.invoke()
         }
     }
+
+    /**
+     * Video on this camera must go through Camera2 (no CameraX recorder qualities). Read by
+     * HybridCaptureEngine when recording starts.
+     */
+    @Volatile private var lensVideoViaCamera2 = false
+    override val videoNeedsCamera2: Boolean get() = lensVideoViaCamera2
+
+    @Suppress("DEPRECATION")
+    private fun lensHasRecorderQualities(provider: ProcessCameraProvider, selector: CameraSelector): Boolean = try {
+        val info = selector.filter(provider.availableCameraInfos).firstOrNull()
+        info != null && QualitySelector.getSupportedQualities(info).isNotEmpty()
+    } catch (e: Exception) {
+        Log.w(TAG, "Couldn't query recorder qualities", e)
+        false
+    }.also { Log.i(TAG, "Lens ${LensSelectors.idOf(selector)}: CameraX recording ${if (it) "available" else "unavailable, using Camera2"}") }
 
     /** Macro AF and Portrait face-priority 3A via Camera2 interop (build-time options). */
     @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
@@ -581,6 +610,7 @@ class CameraXProvider(
                 if (!isPanoramaActive) startPanorama({}, onError) else stopPanorama(onSuccess, onError)
             }
             currentMode == CameraMode.PORTRAIT -> capturePortrait(onSuccess, onError)
+            currentMode == CameraMode.SCAN -> onError(Exception("Scan mode captures with captureDocument"))
             currentMode == CameraMode.SLOW_MO -> onError(Exception("Capture photo not supported in Slow Mo mode."))
             currentPrefs.resolution == ResolutionMode.MP_12 && !isFrontCamera -> captureBinnedPhoto(onSuccess, onError)
             else -> captureSinglePhoto(onSuccess, onError)
@@ -815,7 +845,12 @@ class CameraXProvider(
 
         // Presets follow the physical lenses (e.g. .5/1/2/5 on a Pixel Pro; no 10x stop).
         // Wide selfie cameras label their full view ".7x" (labelScale 0.7) and add a "1x" crop.
-        val (presets, labelScale) = zoomPresetCache.getOrPut(c2.cameraId) {
+        // A specific rear lens (ultra wide, macro): its own view is "0.6x" etc.; its presets are
+        // just that view and 2x of it (the other lenses are in the lens row).
+        val lensScale = LensSelectors.labelScaleOf(lastCameraSelector)?.takeIf { !isFront }
+        val (presets, labelScale) = if (lensScale != null) {
+            listOf(minZoom, 2f * minZoom).filter { it <= maxZoom + 0.01f } to lensScale
+        } else zoomPresetCache.getOrPut(c2.cameraId) {
             val manager = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
             val scale = ZoomPresets.labelScale(manager, c2.cameraId, isFront)
             ZoomPresets.compute(manager, c2.cameraId, minZoom, maxZoom, isFront, scale) to scale
@@ -934,6 +969,38 @@ class CameraXProvider(
         portraitFacesListener = listener
     }
 
+    override fun setOnDocumentListener(listener: (com.fearmikey.camera.data.engine.analysis.DocumentFrame) -> Unit) {
+        documentListener = listener
+    }
+
+    override fun captureDocument(onCaptured: (Bitmap, FloatArray?) -> Unit, onError: (Exception) -> Unit) {
+        if (currentMode != CameraMode.SCAN) {
+            onError(IllegalStateException("Not in Scan mode"))
+            return
+        }
+        captureUprightBitmap(onBitmap = { bitmap ->
+            // The still is sharper and larger than the live frames: find the outline again on it.
+            val corners = com.fearmikey.camera.data.engine.processing.DocumentScanner.detect(bitmap)
+            Log.i(TAG, "Scan: ${bitmap.width}x${bitmap.height}, document ${if (corners != null) "found" else "not found"}")
+            withContext(Dispatchers.Main) { onCaptured(bitmap, corners) }
+        }, onError = onError, maxPixels = SCAN_MAX_PIXELS)
+    }
+
+    override fun saveDocument(page: Bitmap, onSuccess: (String) -> Unit, onError: (Exception) -> Unit) {
+        val location = locationProvider()
+        scope.launch(Dispatchers.IO) {
+            val uri = try {
+                mediaSaver.saveJpeg(page, "SCAN", location)
+            } catch (e: Exception) {
+                Log.e(TAG, "Saving the scan failed", e)
+                null
+            }
+            withContext(Dispatchers.Main) {
+                if (uri != null) onSuccess(uri.toString()) else onError(Exception("Failed to save the scan"))
+            }
+        }
+    }
+
     /** Whether the selected camera offers the FACE_PRIORITY scene mode (cached per selector). */
     private fun supportsFacePriority(): Boolean {
         val selector = lastCameraSelector ?: return false
@@ -945,8 +1012,9 @@ class CameraXProvider(
             } else {
                 android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
             }
-            manager.cameraIdList.map { manager.getCameraCharacteristics(it) }
-                .firstOrNull { it[android.hardware.camera2.CameraCharacteristics.LENS_FACING] == facing }
+            (LensSelectors.idOf(selector)?.let { manager.getCameraCharacteristics(it) }
+                ?: manager.cameraIdList.map { manager.getCameraCharacteristics(it) }
+                    .firstOrNull { it[android.hardware.camera2.CameraCharacteristics.LENS_FACING] == facing })
                 ?.get(android.hardware.camera2.CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
                 ?.contains(android.hardware.camera2.CameraMetadata.CONTROL_SCENE_MODE_FACE_PRIORITY) == true
         } catch (e: Exception) {
@@ -1016,8 +1084,9 @@ class CameraXProvider(
         } else {
             android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
         }
-        manager.cameraIdList.map { manager.getCameraCharacteristics(it) }
-            .firstOrNull { it[android.hardware.camera2.CameraCharacteristics.LENS_FACING] == facing }
+        (LensSelectors.idOf(selector)?.let { manager.getCameraCharacteristics(it) }
+            ?: manager.cameraIdList.map { manager.getCameraCharacteristics(it) }
+                .firstOrNull { it[android.hardware.camera2.CameraCharacteristics.LENS_FACING] == facing })
             ?.get(android.hardware.camera2.CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?.any { it.lower == fps && it.upper == fps } == true
     } catch (e: Exception) {
@@ -1105,6 +1174,24 @@ class CameraXProvider(
             if (it !== bitmap) bitmap.recycle()
         }
     }
+
+    // Astro sessions run on Camera2 (HybridCaptureEngine routes them there).
+    override fun getAstroCapabilities(lensId: String?): com.fearmikey.camera.domain.model.AstroCapabilities? = null
+
+    override fun getAstroLenses(): List<com.fearmikey.camera.domain.model.AstroLens> = emptyList()
+
+    override fun startAstro(
+        config: com.fearmikey.camera.domain.model.AstroConfig,
+        onEvent: (com.fearmikey.camera.domain.model.AstroEvent) -> Unit,
+    ) {
+        onEvent(
+            com.fearmikey.camera.domain.model.AstroEvent.Finished(
+                0, null, UnsupportedOperationException("Astro needs Camera2")
+            )
+        )
+    }
+
+    override fun stopAstro() = Unit
 
     override fun unbind() {
         cameraProvider?.unbindAll()
@@ -1270,6 +1357,8 @@ class CameraXProvider(
         // Portrait works on <= ~12.6MP: full-sensor (e.g. 50MP) bitmaps would cost ~200MB each
         // and the segmentation/blur run at fixed working sizes anyway.
         const val PORTRAIT_MAX_PIXELS = 12_600_000L
+        /** Scan stills: plenty for text at A4 (about 300 dpi), light enough to flatten quickly. */
+        const val SCAN_MAX_PIXELS = 12_600_000L
         // Crop ratios are passed to CameraX as integer Rationals: long side x 1000 / 1000.
         const val CROP_RATIO_SCALE = 1000
     }

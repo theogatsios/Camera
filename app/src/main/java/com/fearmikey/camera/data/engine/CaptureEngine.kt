@@ -7,6 +7,10 @@ import com.fearmikey.camera.data.engine.analysis.CodeScanFrame
 import com.fearmikey.camera.data.engine.analysis.PortraitFaceFrame
 import com.fearmikey.camera.data.engine.gesture.GestureResult
 import androidx.camera.core.MeteringPoint
+import com.fearmikey.camera.domain.model.AstroCapabilities
+import com.fearmikey.camera.domain.model.AstroConfig
+import com.fearmikey.camera.domain.model.AstroEvent
+import com.fearmikey.camera.domain.model.AstroLens
 import com.fearmikey.camera.domain.model.CameraMode
 import com.fearmikey.camera.domain.model.ProConfig
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
@@ -114,6 +118,53 @@ interface CaptureEngine {
      * [PortraitFaceFrame.EMPTY] whenever the camera rebinds.
      */
     fun setOnPortraitFacesListener(listener: (PortraitFaceFrame) -> Unit)
+
+    /**
+     * Live document outline (main thread) while in SCAN mode, for the viewfinder overlay;
+     * [com.fearmikey.camera.data.engine.analysis.DocumentFrame.EMPTY] whenever the camera rebinds.
+     */
+    fun setOnDocumentListener(listener: (com.fearmikey.camera.data.engine.analysis.DocumentFrame) -> Unit) = Unit
+
+    /**
+     * Scan mode: takes a photo into memory (upright, cropped to the viewfinder) and looks for the
+     * document in it. [onCaptured] (main thread) gets the photo and the outline (DocumentQuad
+     * layout), null when none was found. Nothing is saved yet.
+     */
+    fun captureDocument(onCaptured: (android.graphics.Bitmap, FloatArray?) -> Unit, onError: (Exception) -> Unit) {
+        onError(UnsupportedOperationException("Scanning isn't available"))
+    }
+
+    /** Saves a finished scan as a JPEG; [onSuccess] (main thread) gets its URI. */
+    fun saveDocument(page: android.graphics.Bitmap, onSuccess: (String) -> Unit, onError: (Exception) -> Unit) {
+        onError(UnsupportedOperationException("Scanning isn't available"))
+    }
+
+    /**
+     * What Astro mode can do on the selected lens (manual sensor, real exposure range, RAW,
+     * exact Kelvin), or null when unknown. Reads camera characteristics: call off the main thread.
+     */
+    fun getAstroCapabilities(lensId: String? = null): AstroCapabilities?
+
+    /**
+     * Every physical lens facing the selected way that Astro can open (ultra wide, main,
+     * telephoto, macro), sorted by [AstroLens.zoom]. Reads characteristics: off the main thread.
+     */
+    fun getAstroLenses(): List<AstroLens>
+
+    /**
+     * Starts an Astro interval session (star trails) with [config]. Events arrive on the main
+     * thread; exactly one [AstroEvent.Finished] ends every session, including failed starts.
+     */
+    fun startAstro(config: AstroConfig, onEvent: (AstroEvent) -> Unit)
+
+    /**
+     * Video on the bound lens is recorded through Camera2 (CameraX has no recorder profiles for
+     * it), so the UI shows the Camera2 recording preview. Known once the camera is ready.
+     */
+    val videoNeedsCamera2: Boolean get() = false
+
+    /** Ends the running Astro session (keeps the frames already taken). */
+    fun stopAstro()
 
     fun unbind()
 }

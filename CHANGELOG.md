@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- Scan mode for documents, at the end of the photo modes. Point at a page, receipt or card: its outline is found and shown live. Take the shot and the page comes out flattened, with even white paper and crisp text, like a scanner. Choose its look (Auto, Grayscale, B&W or Original), drag the corners if the outline needs help (a magnifier shows the edge under your finger), then Save. Nothing is saved until you do.
+- 0.6x / 1x / 2x buttons in photo and video, like the stock camera: 0.6x opens the ultra-wide lens itself (not a crop), 1x and 2x are the main lens. Pinch still zooms freely, and the active button shows the exact zoom. Night, HDR, time lapse and the other modes shoot with the chosen lens too; Portrait keeps its 1x/2x and Panorama always uses the main lens. The low-resolution macro lens is no longer offered.
+- Video on lenses that Android gives no recording profiles for (such as the ultra wide on the Redmi Note 13 Pro 5G) used to show nothing. Those lenses now record through Camera2: 30 fps H.264 with sound, at 4K or 1080p as set (or the closest the lens offers), with stabilization as set. Zoom stays fixed while recording on them.
+- Astro mode for star trails, in the photo modes next to Night. Put the phone on a tripod, set ISO, shutter speed, white balance, focus, number of frames and the gap between them from the chips above the shutter, and tap the shutter. The camera then shoots frame after frame with exactly the same settings until it reaches the count or you tap Stop.
+  - Shutter speeds go up to your sensor's real maximum (often 30 s or more), not the 1 s limit of the manual controls.
+  - Experimental: on Qualcomm phones whose camera driver allows longer exposures than it reports to Android (e.g. 55 s instead of 1 s), the shutter dial goes up to that limit. Your ISO is sent along too; if the camera then won't do the long exposure, Astro drops the ISO after the first frame and lets the camera choose it. The session screen shows the exposure and ISO each frame actually got.
+  - Every physical lens is available: ultra wide (0.6x), main, telephoto where the phone has one, and macro, including lenses some ROMs hide from apps. Each shoots with its own limits, and the viewfinder zooms to match the chosen lens.
+  - Focus is locked, at infinity by default, with a fine dial from 1 m to infinity.
+  - White balance is set in Kelvin (2500 to 7500 K). Where the camera exposes its colour calibration, the temperature is computed exactly from it, so 4000 K looks the same on every frame and every phone; otherwise the nearest preset is used. Auto WB is still available.
+  - Optical stabilization is turned off (on a tripod it only makes the frames drift) and no hidden digital gain is added.
+  - Every frame is saved as the camera's JPEG plus an optional DNG in its own folder, DCIM/Astro/<date_time>, ready for stacking. The next exposure starts as soon as the previous one is read out, so the trails have no gaps beyond the sensor readout and the gap you choose.
+  - While it runs, a dark red screen shows the frames saved, the current exposure, the time left and the free storage, keeps the screen on at minimum brightness and has a Stop button (Back, the shutter and the volume key stop it too). The timer setting works as a start delay.
+
+### Improved
+- Astro and Scan show no text hints: no plan line or notes under the Astro settings, no summary when a session ends and no "keep the screen on" line during it; no hints on the Scan viewfinder or after a scan. Real errors are still reported.
+- HDR photos merge about 3 times faster (around 1 to 1.5 s instead of 3.5 to 4 s on a mid-range phone), with the same look: the exposure blend is worked out on quarter-size frames and only the fine detail is combined at full size. Frames are now aligned without cropping, so the result is always exactly the photo's size.
+
+### Fixed
+- HDR photos could sit on "merging" for 30 seconds and then fail on some phones (seen on the Redmi Note 13 Pro 5G with LineageOS), whose camera fails the metadata of the metering frames. Metering now ends on time however the camera reports, a bracket frame that only lost its metadata still counts, and if frames go missing the photo is merged from the ones that arrived (or the normal exposure is saved) within a few seconds.
+- HDR photos no longer fail when merging runs out of memory: the merge is retried at a smaller size, and if that fails too the normal exposure is saved, so a photo is always kept.
+- HDR merging could finish and then fail to write its result ("output bitmap unusable"). The result image is now claimed before merging starts, so this can't fail at the end, and a size difference is resized instead of failing.
+
 ## [1.2.5] - 2026-11-25
 
 ### Fixed
