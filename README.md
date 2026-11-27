@@ -92,7 +92,7 @@ The universal APK includes all four ABIs (OpenCV makes it large). To build a sin
 
 ## Credits
 
-Built on [fearmikey/Camera](https://github.com/fearmikey/Camera). All the original features, the architecture and the native processing are theirs; if you enjoy the app, please consider [supporting the original author](https://buymeacoffee.com/ximw7nxi1j). Issues with this fork's additions (Astro, Scan, lenses) belong in [this repository's issue tracker](https://github.com/theogatsios/Camera/issues).
+Built on [fearmikey/Camera](https://github.com/fearmikey/Camera). All the original features, the architecture and the native processing are theirs. Issues with this fork's additions (Astro, Scan, lenses) belong in [this repository's issue tracker](https://github.com/theogatsios/Camera/issues).
 
 ## License
 
