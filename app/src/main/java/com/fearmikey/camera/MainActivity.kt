@@ -467,7 +467,9 @@ fun CameraScreen(
                 zoomLevel = { viewModel.zoomState.value.level },
                 isFrontCamera = uiState.isFrontCamera,
                 gridMode = uiState.userPreferences.gridMode,
-                showLeveler = uiState.userPreferences.showLeveler,
+                // Scan and Astro show no hints: no horizon or flat-down level there.
+                showLeveler = uiState.userPreferences.showLeveler &&
+                    uiState.currentMode != CameraMode.SCAN && uiState.currentMode != CameraMode.ASTRO,
                 levelFlow = viewModel.levelState,
                 focusFlow = viewModel.focusState,
                 gestureFlow = viewModel.gestureState,

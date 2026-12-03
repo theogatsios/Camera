@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file.
   - While it runs, a dark red screen shows the frames saved, the current exposure, the time left and the free storage, keeps the screen on at minimum brightness and has a Stop button (Back, the shutter and the volume key stop it too). The timer setting works as a start delay.
 
 ### Improved
+- Astro and Scan don't show the framing hints (horizon and flat-down levels) either.
 - Astro and Scan show no text hints: no plan line or notes under the Astro settings, no summary when a session ends and no "keep the screen on" line during it; no hints on the Scan viewfinder or after a scan. Real errors are still reported.
 - HDR photos merge about 3 times faster (around 1 to 1.5 s instead of 3.5 to 4 s on a mid-range phone), with the same look: the exposure blend is worked out on quarter-size frames and only the fine detail is combined at full size. Frames are now aligned without cropping, so the result is always exactly the photo's size.
 
